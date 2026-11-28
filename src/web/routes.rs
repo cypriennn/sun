@@ -1,6 +1,6 @@
 use crate::{
     config::EffectiveConfig,
-    domain::{Attachment, BuiltinTool, Chat, Message, Role, SharedFile, UserContext},
+    domain::{Attachment, BuiltinTool, Chat, Message, Role, SearchScope, SharedFile, UserContext},
     error::AppError,
     files,
     llm::{ChatCompletionRequest, LlmEvent, PreparedMessage},
@@ -71,7 +71,6 @@ async fn render_chat_view(
         .iter()
         .map(|s| McpViewItem {
             name: s.name.clone(),
-            url: s.url.clone(),
             enabled: active_mcp.iter().any(|a| a.name == s.name),
             has_key: user_state
                 .mcp
@@ -355,6 +354,20 @@ pub async fn delete_chat(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn delete_message(
+    State(state): State<AppState>,
+    user: UserContext,
+    Path((id, message_id)): Path<(String, String)>,
+) -> Result<Json<Value>, AppError> {
+    let _guard = state.generation_guard(&user.user_id).await?;
+    let store = state.storage();
+    let mut chat = store.get_chat(&user.user_id, &id).await?;
+    chat.delete_message(&message_id)?;
+    chat.updated_at = now_millis();
+    store.save_chat(&user.user_id, &chat).await?;
+    Ok(Json(json!({ "estimated_tokens": chat.estimated_tokens() })))
+}
+
 #[derive(Deserialize)]
 pub struct ForkPayload {
     through: String,
@@ -566,7 +579,7 @@ pub async fn compact_chat(
         String::new(),
     );
 
-    let resp_json = json!({
+    let mut resp_json = json!({
         "user_msg": {
             "id": user_marker.id,
             "html": markdown::render(&user_marker.content),
@@ -581,6 +594,7 @@ pub async fn compact_chat(
     });
 
     chat.messages = vec![user_marker, assistant_summary];
+    resp_json["estimated_tokens"] = json!(chat.estimated_tokens());
     chat.updated_at = now_millis();
     state.storage().save_chat(&user.user_id, &chat).await?;
 
@@ -596,6 +610,32 @@ pub struct FolderNamePayload {
 pub struct RenameFolderPayload {
     pub old_name: String,
     pub new_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct FolderSearchPayload {
+    name: String,
+    scope: SearchScope,
+}
+
+pub async fn update_folder_search(
+    State(state): State<AppState>,
+    user: UserContext,
+    Json(payload): Json<FolderSearchPayload>,
+) -> Result<StatusCode, AppError> {
+    if !state
+        .effective_for(&user)
+        .allowed_tools
+        .contains(&BuiltinTool::Search)
+    {
+        return Err(AppError::NotFound("search is not allowed".to_owned()));
+    }
+    let _guard = state.generation_guard(&user.user_id).await?;
+    state
+        .storage()
+        .update_folder_search(&user.user_id, &payload.name, payload.scope)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn create_folder(
@@ -615,6 +655,7 @@ pub async fn rename_folder(
     user: UserContext,
     Json(payload): Json<RenameFolderPayload>,
 ) -> Result<StatusCode, AppError> {
+    let _guard = state.generation_guard(&user.user_id).await?;
     state
         .storage()
         .rename_folder(&user.user_id, &payload.old_name, &payload.new_name)
@@ -627,6 +668,7 @@ pub async fn delete_folder(
     user: UserContext,
     Json(payload): Json<FolderNamePayload>,
 ) -> Result<StatusCode, AppError> {
+    let _guard = state.generation_guard(&user.user_id).await?;
     state
         .storage()
         .delete_folder(&user.user_id, &payload.name)
@@ -761,6 +803,15 @@ pub async fn stream_chat(
         chat.system_prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
 
+    let folder_scope = match chat.folder.as_deref() {
+        Some(folder) if effective.allowed_tools.contains(&BuiltinTool::Search) => Some(
+            state
+                .storage()
+                .folder_search_scope(&user.user_id, folder)
+                .await?,
+        ),
+        _ => None,
+    };
     let user_msg_event = apply_stream_action(&state, &user.user_id, &mut chat, req.action).await?;
     chat.updated_at = now_millis();
     if !temporary {
@@ -776,9 +827,11 @@ pub async fn stream_chat(
             "type": "init",
             "chat_id": chat.id,
             "title": chat.title,
+            "folder": chat.folder,
             "user_msg": user_msg_event,
             "assistant_id": assistant_id,
             "model_name": chosen_model.display_name(),
+            "estimated_tokens": chat.estimated_tokens(),
         }),
     )
     .await;
@@ -808,6 +861,10 @@ pub async fn stream_chat(
         let active_tools: Vec<_> = effective
             .builtin_tools(&user_state)
             .filter_map(|(tool, enabled)| {
+                let enabled = match (tool, folder_scope) {
+                    (BuiltinTool::Search, Some(scope)) => scope != SearchScope::Off,
+                    _ => enabled,
+                };
                 (enabled
                     && (!temporary
                         || matches!(
@@ -825,12 +882,17 @@ pub async fn stream_chat(
                 .copied()
                 .filter_map(tools::builtin_tool_spec),
         );
+        let search_folder = chat
+            .folder
+            .as_deref()
+            .filter(|_| folder_scope == Some(SearchScope::Folder));
 
         let mut content = String::new();
         let mut thought = String::new();
 
         let saved_user = (!temporary).then_some(user.user_id.as_str());
         for _ in 0..12 {
+            let transcript_bytes = chat.transcript_bytes();
             let prepared =
                 files::prepare_messages(state.storage(), &user.user_id, &chat.id, &chat.messages)
                     .await;
@@ -877,7 +939,7 @@ pub async fn stream_chat(
                         thought.push_str(&r_delta);
                         dirty = true;
                         if last_render.elapsed() >= Duration::from_millis(35) {
-                            if !send_render(&tx, &content, &thought).await {
+                            if !send_render(&tx, &content, &thought, transcript_bytes).await {
                                 persist_assistant(
                                     &state,
                                     saved_user,
@@ -923,7 +985,7 @@ pub async fn stream_chat(
                 }
             }
 
-            if dirty && !send_render(&tx, &content, &thought).await {
+            if dirty && !send_render(&tx, &content, &thought, transcript_bytes).await {
                 persist_assistant(
                     &state,
                     saved_user,
@@ -968,7 +1030,7 @@ pub async fn stream_chat(
                     match tools::execute_builtin(
                         &state,
                         &effective,
-                        (&user.user_id, &chat.id),
+                        (&user.user_id, &chat.id, search_folder),
                         tool,
                         &call.function.arguments,
                         &tx,
@@ -1013,7 +1075,7 @@ pub async fn stream_chat(
             assistant_id = new_id();
             if !send_ndjson(
                 &tx,
-                &json!({ "type": "continue", "assistant_id": assistant_id }),
+                &json!({ "type": "continue", "assistant_id": assistant_id, "estimated_tokens": chat.estimated_tokens() }),
             )
             .await
             {
@@ -1041,6 +1103,7 @@ pub async fn stream_chat(
                 "html": final_html,
                 "raw": content,
                 "reasoning": thought,
+                "estimated_tokens": chat.estimated_tokens(),
             }),
         )
         .await;
@@ -1226,6 +1289,7 @@ async fn send_render(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     content: &str,
     reasoning: &str,
+    transcript_bytes: usize,
 ) -> bool {
     send_ndjson(
         tx,
@@ -1233,6 +1297,7 @@ async fn send_render(
             "type": "render",
             "html": markdown::render(content),
             "reasoning": reasoning,
+            "estimated_tokens": (transcript_bytes + content.len()).div_ceil(4),
         }),
     )
     .await

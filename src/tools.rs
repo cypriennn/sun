@@ -144,7 +144,7 @@ pub fn builtin_tool_spec(tool: BuiltinTool) -> Option<ToolSpec> {
         BuiltinTool::Search => ToolSpec {
             name,
             description:
-                "Search across your other conversations and extracted documents for matching text."
+                "Search other conversations and extracted documents within the configured search scope."
                     .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -235,7 +235,7 @@ async fn ask_browser(
 pub async fn execute_builtin(
     state: &AppState,
     cfg: &EffectiveConfig,
-    (user_id, chat_id): (&str, &str),
+    (user_id, chat_id, search_folder): (&str, &str, Option<&str>),
     tool: BuiltinTool,
     raw_args: &str,
     stream_tx: &mpsc::Sender<Result<Bytes, Infallible>>,
@@ -320,7 +320,7 @@ pub async fn execute_builtin(
             let args: SearchArgs = parse_json_args(raw_args)?;
             let hits = state
                 .storage()
-                .search_other_chats(user_id, chat_id, &args.query)
+                .search_other_chats(user_id, chat_id, search_folder, &args.query)
                 .await?;
             Ok(BuiltinOutcome {
                 output: serde_json::to_string(&hits)?,

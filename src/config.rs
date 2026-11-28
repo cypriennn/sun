@@ -85,6 +85,7 @@ impl Default for ServerConfig {
 const DEFAULT_ACCENT_COLOR: &str = "#4f8cff";
 const DEFAULT_BACKGROUND_COLOR: &str = "#0d0f12";
 const DEFAULT_PANEL_COLOR: &str = "#13161b";
+const DEFAULT_FONT_FAMILY: &str = "Palatino, 'Palatino Linotype', 'Book Antiqua', Georgia, serif";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -94,6 +95,9 @@ pub struct BrandingConfig {
     pub accent_color: String,
     pub background_color: String,
     pub panel_color: String,
+    pub font_family: String,
+    pub welcome_message: String,
+    pub show_version: bool,
 }
 
 impl Default for BrandingConfig {
@@ -104,6 +108,9 @@ impl Default for BrandingConfig {
             accent_color: DEFAULT_ACCENT_COLOR.to_owned(),
             background_color: DEFAULT_BACKGROUND_COLOR.to_owned(),
             panel_color: DEFAULT_PANEL_COLOR.to_owned(),
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            welcome_message: "Embrace the sun".to_owned(),
+            show_version: false,
         }
     }
 }
@@ -119,6 +126,19 @@ impl BrandingConfig {
 
     pub fn safe_panel(&self) -> &str {
         safe_color(&self.panel_color, DEFAULT_PANEL_COLOR)
+    }
+
+    pub fn safe_font_family(&self) -> &str {
+        let font = self.font_family.trim();
+        if !font.is_empty()
+            && font
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ,-'\"".contains(&b))
+        {
+            font
+        } else {
+            DEFAULT_FONT_FAMILY
+        }
     }
 }
 
