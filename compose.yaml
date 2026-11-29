@@ -3,24 +3,15 @@ name: sun
 services:
   sun:
     build: .
-    image: ghcr.io/cypriennn/sun:latest
-    container_name: sun
+    image: ghcr.io/cypriennn/sun:main
     restart: unless-stopped
     env_file:
       - path: .env
         required: false
-    environment:
-      SUN_CONFIG: /app/config.toml
-      SUN_BIND: 0.0.0.0:3030
     ports:
       - "${SUN_LISTEN:-127.0.0.1:3030}:3030"
     volumes:
-      - type: bind
-        source: ./config.toml
-        target: /app/config.toml
-        read_only: true
-        bind:
-          create_host_path: false
+      - ./config.toml:/app/config.toml:ro
       - sun_data:/app/data
     read_only: true
     tmpfs:
