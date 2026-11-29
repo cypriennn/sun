@@ -7,4 +7,4 @@
 - Follow idiomatic Rust and established naming and formatting conventions. Write in English. Comment only when the code cannot make an essential constraint clear.
 - Treat configuration as code: keep app settings in readable, reproducible, hot-reloaded `config.toml`, not the UI. Keep `config.example.toml` in sync with the schema and global secrets in the environment.
 - Keep the UI dark, server-rendered, and chat-only. Ship minimal HTML/CSS/JS; no animations, settings pages, or service worker.
-- Do not work on `main` branch. Commit per milestone and stop for review. Follow conventionalcommits.org. Write docs only on request. The maintainer signs, pushes, and merges.
+- Work on the `dev` branch. Stage each milestone for the maintainer to sign the commit, then stop for review. Follow conventionalcommits.org. Write docs only on request. The maintainer pushes and merges.

@@ -463,6 +463,16 @@ system_prompt = "SRE_ONLY_PROMPT"
     assert_eq!(alice_chat["model"], "big");
     assert_eq!(
         client
+            .delete(format!("{base}/api/chats/{cid}/messages/sample-message"))
+            .header(header::COOKIE, &bob)
+            .send()
+            .await
+            .expect("cross-user message deletion")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
             .post(format!("{base}/api/chats/{cid}/fork"))
             .header(header::COOKIE, &bob)
             .json(&json!({"through": "sample-message"}))
@@ -677,6 +687,7 @@ system_prompt = "SRE_ONLY_PROMPT"
             .search_other_chats(
                 &bob_uid,
                 bob_chat["id"].as_str().expect("bob ID"),
+                None,
                 "ALICE_PRIVATE_DATA"
             )
             .await

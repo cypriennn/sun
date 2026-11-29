@@ -48,6 +48,15 @@ pub enum BuiltinTool {
     SchedulePrompt,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchScope {
+    #[default]
+    Off,
+    Folder,
+    All,
+}
+
 impl BuiltinTool {
     pub const ALL: [Self; 7] = [
         Self::CurrentTimestamp,
@@ -206,6 +215,42 @@ impl Chat {
             updated_at: now,
             messages: Vec::new(),
         }
+    }
+
+    pub fn transcript_bytes(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|msg| {
+                msg.content.len()
+                    + msg
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.function.name.len() + call.function.arguments.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    pub fn estimated_tokens(&self) -> usize {
+        self.transcript_bytes().div_ceil(4)
+    }
+
+    pub fn delete_message(&mut self, id: &str) -> Result<(), crate::error::AppError> {
+        let index = self
+            .messages
+            .iter()
+            .position(|msg| msg.id == id && matches!(msg.role, Role::User | Role::Assistant))
+            .ok_or_else(|| crate::error::AppError::NotFound("message not found".to_owned()))?;
+        let removed = self.messages.remove(index);
+        if !removed.tool_calls.is_empty() {
+            let end = index
+                + self.messages[index..]
+                    .iter()
+                    .take_while(|msg| msg.role == Role::Tool)
+                    .count();
+            self.messages.drain(index..end);
+        }
+        Ok(())
     }
 }
 

@@ -56,6 +56,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/chats/{id}/compact", post(routes::compact_chat))
         .route("/api/chats/{id}/fork", post(routes::fork_chat))
         .route(
+            "/api/chats/{id}/messages/{message_id}",
+            delete(routes::delete_message),
+        )
+        .route("/api/folders/search", patch(routes::update_folder_search))
+        .route(
             "/api/folders",
             post(routes::create_folder)
                 .patch(routes::rename_folder)
@@ -352,6 +357,10 @@ enabled_by_default = false
         assert!(home_html.contains("name=\"theme-color\" content=\"#141018\""));
         assert!(home_html.contains("rel=\"icon\" href=\"/icon.svg\""));
         assert!(home_html.contains("class=\"brand-logo\" src=\"/icon.svg\""));
+        assert!(home_html.contains("class=\"empty-state\">Embrace the sun</div>"));
+        assert!(home_html.contains("--font: Palatino"));
+        assert!(!home_html.contains("class=\"app-version\""));
+        assert!(!home_html.contains("/mcp\""));
         let icon = client
             .get(format!("{base}/icon.svg"))
             .send()
@@ -434,6 +443,7 @@ enabled_by_default = false
         assert!(done["html"].as_str().unwrap_or("").contains("<math"));
         assert!(done["html"].as_str().unwrap_or("").contains("copy-code"));
         assert_eq!(done["reasoning"], "step1");
+        assert!(done["estimated_tokens"].as_u64().is_some_and(|n| n > 0));
 
         let oversized = vec![b'x'; 700];
         let (ct_big, body_big) = build_multipart(&[("huge.txt", "text/plain", &oversized)]);
@@ -546,6 +556,26 @@ enabled_by_default = false
             .expect("fork markup");
         assert!(fork_page.contains("First question"));
         assert!(!fork_page.contains("Inspect these attachments"));
+        let deleted: Value = client
+            .delete(format!("{base}/api/chats/{fork_id}/messages/{user_msg_id}"))
+            .send()
+            .await
+            .expect("delete user message")
+            .error_for_status()
+            .expect("deleted")
+            .json()
+            .await
+            .expect("token estimate");
+        assert_eq!(deleted["estimated_tokens"], 0);
+        let deleted_page = client
+            .get(format!("{base}/c/{fork_id}"))
+            .send()
+            .await
+            .expect("empty fork")
+            .text()
+            .await
+            .expect("HTML");
+        assert!(!deleted_page.contains("data-msg-id="));
         let copied = client
             .get(format!("{base}/api/chats/{fork_id}/files/fw.bin"))
             .send()

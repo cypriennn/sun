@@ -1,11 +1,11 @@
 use crate::{
-    domain::{BuiltinTool, Chat, ChatSummary, Role, UserState},
+    domain::{BuiltinTool, Chat, ChatSummary, Role, SearchScope, UserState},
     error::AppError,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -25,6 +25,8 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct UserIndex {
     #[serde(default)]
     folders: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    folder_search: BTreeMap<String, SearchScope>,
     #[serde(default)]
     chats: Vec<ChatSummary>,
 }
@@ -50,6 +52,7 @@ struct TokenUsageRecord {
 pub struct SidebarData {
     pub folders: Vec<String>,
     pub chats: Vec<ChatSummary>,
+    pub folder_search: BTreeMap<String, SearchScope>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -240,6 +243,7 @@ impl Storage {
         let idx = self.ensure_index(user_id).await?;
         Ok(SidebarData {
             folders: idx.folders.into_iter().collect(),
+            folder_search: idx.folder_search,
             chats: idx.chats,
         })
     }
@@ -358,6 +362,35 @@ impl Storage {
         self.persist_index(user_id, idx).await
     }
 
+    pub async fn update_folder_search(
+        &self,
+        user_id: &str,
+        name: &str,
+        scope: SearchScope,
+    ) -> Result<(), AppError> {
+        let _guard = self.mutation_guard(user_id).await;
+        let folder = sanitize_folder(name)?;
+        let mut idx = self.ensure_index(user_id).await?;
+        if !idx.folders.contains(&folder) {
+            return Err(AppError::NotFound("folder not found".to_owned()));
+        }
+        if scope == SearchScope::Off {
+            idx.folder_search.remove(&folder);
+        } else {
+            idx.folder_search.insert(folder, scope);
+        }
+        self.persist_index(user_id, idx).await
+    }
+
+    pub async fn folder_search_scope(
+        &self,
+        user_id: &str,
+        folder: &str,
+    ) -> Result<SearchScope, AppError> {
+        let idx = self.ensure_index(user_id).await?;
+        Ok(idx.folder_search.get(folder).copied().unwrap_or_default())
+    }
+
     pub async fn rename_folder(
         &self,
         user_id: &str,
@@ -371,7 +404,12 @@ impl Storage {
         if !idx.folders.remove(&old_clean) {
             return Err(AppError::NotFound("folder not found".to_owned()));
         }
-        idx.folders.insert(new_clean.clone());
+        let scope = idx.folder_search.remove(&old_clean);
+        if idx.folders.insert(new_clean.clone())
+            && let Some(scope) = scope
+        {
+            idx.folder_search.insert(new_clean.clone(), scope);
+        }
         self.relocate_folder_chats(user_id, &mut idx, &old_clean, Some(new_clean))
             .await?;
         self.persist_index(user_id, idx).await
@@ -382,6 +420,7 @@ impl Storage {
         let clean = sanitize_folder(name)?;
         let mut idx = self.ensure_index(user_id).await?;
         idx.folders.remove(&clean);
+        idx.folder_search.remove(&clean);
         self.relocate_folder_chats(user_id, &mut idx, &clean, None)
             .await?;
         self.persist_index(user_id, idx).await
@@ -536,6 +575,7 @@ impl Storage {
         &self,
         user_id: &str,
         current_chat_id: &str,
+        folder: Option<&str>,
         query: &str,
     ) -> Result<Vec<SearchHit>, AppError> {
         let needle = query.trim().to_lowercase();
@@ -546,7 +586,9 @@ impl Storage {
         let mut hits = Vec::new();
 
         for summary in &idx.chats {
-            if summary.id == current_chat_id {
+            if summary.id == current_chat_id
+                || folder.is_some_and(|name| summary.folder.as_deref() != Some(name))
+            {
                 continue;
             }
             if let Ok(chat) = self.get_chat(user_id, &summary.id).await {

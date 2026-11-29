@@ -31,6 +31,161 @@ fn events(body: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn project_search_scopes_limit_results_and_survive_rename() {
+    use crate::domain::{Message, Role};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let upstream = Router::new().route("/responses", post(|Json(body): Json<Value>| async move {
+        let output = if body["input"].to_string().contains("function_call_output") {
+            json!([{"type": "message", "content": [{"type": "output_text", "text": "Found matches"}]}])
+        } else if body["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "search")) {
+            json!([{"type": "function_call", "id": "fc_search", "call_id": "search_call", "name": "search", "arguments": "{\"query\":\"needle\"}"}])
+        } else {
+            json!([{"type": "message", "content": [{"type": "output_text", "text": "Search is off"}]}])
+        };
+        Json(json!({"output": output, "usage": {"total_tokens": 5}}))
+    }));
+    let (upstream, provider) = serve(upstream).await;
+    let dir = PathBuf::from(format!("/tmp/opencode/sun-project-{}", new_id()));
+    let raw = format!(
+        r#"
+[server]
+data_dir = "{}"
+[branding]
+font_family = "Georgia, serif"
+welcome_message = "Hello <sun>"
+show_version = true
+[llm]
+base_url = "{upstream}"
+[[llm.models]]
+id = "test-model"
+[tools]
+search = true
+"#,
+        dir.display()
+    );
+    let state = AppState::new(
+        dir.join("config.toml"),
+        Config::parse_toml(&raw).expect("config"),
+        TEST_SECRETS,
+    )
+    .expect("state");
+    let store = state.storage();
+    for (folder, text) in [
+        (Some("Project"), "needleInside"),
+        (Some("Other"), "needleOutside"),
+        (None, "needleRoot"),
+    ] {
+        let mut chat = store
+            .create_chat(
+                "local",
+                "test-model".to_owned(),
+                None,
+                folder.map(str::to_owned),
+                None,
+            )
+            .await
+            .expect("create");
+        chat.messages
+            .push(Message::text(Role::User, text.to_owned()));
+        store.save_chat("local", &chat).await.expect("save");
+    }
+    let (base, app) = serve(router(state.clone())).await;
+    let client = reqwest::Client::new();
+    let home = client
+        .get(&base)
+        .send()
+        .await
+        .expect("home")
+        .text()
+        .await
+        .expect("HTML");
+    assert!(home.contains("<details class=\"folder\" data-folder=\"Project\">"));
+    assert!(home.contains(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
+    assert!(home.contains("Hello &lt;sun&gt;"));
+    assert!(home.contains("--font: Georgia, serif;"));
+
+    for (folder, scope) in [
+        ("Project", "off"),
+        ("Project", "folder"),
+        ("Renamed", "folder"),
+        ("Renamed", "all"),
+    ] {
+        if folder == "Renamed" && scope == "folder" {
+            client
+                .patch(format!("{base}/api/folders"))
+                .json(&json!({"old_name": "Project", "new_name": "Renamed"}))
+                .send()
+                .await
+                .expect("rename")
+                .error_for_status()
+                .expect("renamed");
+        } else if scope != "off" {
+            client
+                .patch(format!("{base}/api/folders/search"))
+                .json(&json!({"name": folder, "scope": scope}))
+                .send()
+                .await
+                .expect("update scope")
+                .error_for_status()
+                .expect("updated");
+        }
+        let body = client
+            .post(format!("{base}/api/stream"))
+            .json(&json!({
+                "folder": folder, "action": {"type": "send", "content": "Find matches"},
+            }))
+            .send()
+            .await
+            .expect("stream")
+            .error_for_status()
+            .expect("status")
+            .text()
+            .await
+            .expect("body");
+        let response = events(&body);
+        let output = response.iter().find(|event| event["type"] == "tool_end");
+        if scope == "off" {
+            assert!(output.is_none());
+            assert_eq!(response.last().expect("done")["raw"], "Search is off");
+        } else {
+            let output = output.expect("search results")["output"]
+                .as_str()
+                .expect("text");
+            assert!(output.contains("needleInside"));
+            assert_eq!(output.contains("needleOutside"), scope == "all");
+            assert_eq!(output.contains("needleRoot"), scope == "all");
+            let chat_id = response[0]["chat_id"].as_str().expect("chat id");
+            let chat = store.get_chat("local", chat_id).await.expect("chat");
+            let tool_call = chat
+                .messages
+                .iter()
+                .find(|msg| !msg.tool_calls.is_empty())
+                .expect("tool call");
+            client
+                .delete(format!(
+                    "{base}/api/chats/{chat_id}/messages/{}",
+                    tool_call.id
+                ))
+                .send()
+                .await
+                .expect("delete assistant tool message")
+                .error_for_status()
+                .expect("deleted");
+            let chat = store
+                .get_chat("local", chat_id)
+                .await
+                .expect("updated chat");
+            assert_eq!(chat.messages.len(), 2);
+            assert_eq!(chat.messages[1].content, "Found matches");
+        }
+    }
+    app.abort();
+    provider.abort();
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn temporary_chat_is_private_and_location_requires_consent() {
     use futures_util::StreamExt as _;
 

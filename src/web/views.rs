@@ -1,8 +1,8 @@
 use crate::{
     config::{Config, EffectiveConfig, ModelConfig},
     domain::{
-        Attachment, AttachmentKind, BuiltinTool, Chat, ChatSummary, Message, Role, SharedFile,
-        ToolFunctionCall,
+        Attachment, AttachmentKind, BuiltinTool, Chat, ChatSummary, Message, Role, SearchScope,
+        SharedFile, ToolFunctionCall,
     },
     markdown,
     schedule::{Job, JobStatus},
@@ -14,7 +14,6 @@ use std::borrow::Cow;
 
 pub struct McpViewItem {
     pub name: String,
-    pub url: String,
     pub enabled: bool,
     pub has_key: bool,
 }
@@ -64,6 +63,7 @@ pub fn render_page(view: &PageView<'_>) -> Markup {
     let accent = branding.safe_accent();
     let background = branding.safe_background();
     let panel = branding.safe_panel();
+    let font = branding.safe_font_family();
     let brand_name = &branding.name;
     let brand_icon = brand_icon_url(branding);
     let page_title = match view.chat {
@@ -78,7 +78,7 @@ pub fn render_page(view: &PageView<'_>) -> Markup {
         .contains(&BuiltinTool::ForkChat);
     html! {
         (DOCTYPE)
-        html lang="en" style=(format!("--accent: {accent}; --bg: {background}; --panel: {panel};")) {
+        html lang="en" style=(format!("--accent: {accent}; --bg: {background}; --panel: {panel}; --font: {font};")) {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover";
@@ -95,7 +95,7 @@ pub fn render_page(view: &PageView<'_>) -> Markup {
             }
             body {
                 div id="backdrop" class="backdrop" {}
-                div id="app" class="app" data-chat-id=(chat_id) data-can-fork=(can_fork) {
+                div id="app" class="app" data-chat-id=(chat_id) data-can-fork=(can_fork) data-welcome-message=(branding.welcome_message) {
                     aside id="sidebar" class="sidebar" aria-label="Chats and folders" tabindex="-1" {
                         a href="/" class="brand" {
                             img class="brand-logo" src=(brand_icon) alt="";
@@ -119,6 +119,9 @@ pub fn render_page(view: &PageView<'_>) -> Markup {
                                 }
                             }
                         }
+                        @if branding.show_version {
+                            small class="app-version" { "Version " (env!("CARGO_PKG_VERSION")) }
+                        }
                     }
 
                     main id="main-pane" class="main" {
@@ -138,24 +141,23 @@ pub fn render_page(view: &PageView<'_>) -> Markup {
                         }
 
                         section id="messages" class="messages" {
-                            @if let Some(chat) = view.chat {
-                                @if chat.messages.is_empty() {
-                                    div id="empty-state" class="empty-state" { (brand_name) }
-                                } @else {
-                                    @for (i, msg) in chat.messages.iter().enumerate() {
-                                        @if is_visible_message(msg) {
-                                            (render_message(&chat.id, msg, &chat.messages[i + 1..], can_fork))
-                                        }
+                            @if let Some(chat) = view.chat.filter(|chat| chat.messages.iter().any(is_visible_message)) {
+                                @for (i, msg) in chat.messages.iter().enumerate() {
+                                    @if is_visible_message(msg) {
+                                        (render_message(&chat.id, msg, &chat.messages[i + 1..], can_fork))
                                     }
                                 }
                             } @else {
-                                div id="empty-state" class="empty-state" { (brand_name) }
+                                div id="empty-state" class="empty-state" { (branding.welcome_message) }
                             }
                         }
 
                         div id="error-banner" class="error-banner" role="alert" hidden {}
 
                         div class="composer-wrap" {
+                            div class="token-estimate" title="Approximate transcript tokens. Excludes attachments, reasoning, and system prompts." {
+                                "≈ " span id="token-estimate" { (view.chat.map_or(0, Chat::estimated_tokens)) } " tokens"
+                            }
                             div id="attachment-slot" class="att-slot" hidden {}
                             form id="composer" class="composer" {
                                 input type="file" id="file-input" multiple hidden;
@@ -225,7 +227,8 @@ fn render_runtime(view: &PageView<'_>, chat_id: &str) -> Markup {
                     select id="chat-folder" {
                         option value="" selected[current_folder.is_empty()] { "No folder" }
                         @for folder in &view.sidebar.folders {
-                            option value=(folder) selected[current_folder == folder] { (folder) }
+                            option value=(folder) selected[current_folder == folder]
+                                data-search-scope=(search_scope_value(view.sidebar.folder_search.get(folder).copied().unwrap_or_default())) { (folder) }
                         }
                     }
                 }
@@ -258,7 +261,21 @@ fn render_runtime(view: &PageView<'_>, chat_id: &str) -> Markup {
                 summary { "Built-in tools" }
                 div class="runtime-group" {
                     @for &(tool, enabled) in view.builtin_tools {
-                        @if let Some(label) = tool.label() {
+                        @if tool == BuiltinTool::Search {
+                            label id="root-search-label" class="tool-label" hidden[!current_folder.is_empty()] {
+                                input type="checkbox" class="tool-toggle" data-tool="search" checked[enabled];
+                                "Search other chats"
+                            }
+                            @let scope = view.sidebar.folder_search.get(current_folder).copied().unwrap_or_default();
+                            div id="folder-search" hidden[current_folder.is_empty()] {
+                                label for="folder-search-scope" { "Project search" }
+                                select id="folder-search-scope" {
+                                    @for (value, label) in [(SearchScope::Off, "Off"), (SearchScope::Folder, "This folder"), (SearchScope::All, "All chats")] {
+                                        option value=(search_scope_value(value)) selected[value == scope] { (label) }
+                                    }
+                                }
+                            }
+                        } @else if let Some(label) = tool.label() {
                             label class="tool-label" {
                                 input type="checkbox" class="tool-toggle" data-tool=(tool.name()) checked[enabled];
                                 (label)
@@ -294,7 +311,6 @@ fn render_runtime(view: &PageView<'_>, chat_id: &str) -> Markup {
                                     input type="checkbox" class="mcp-toggle" data-mcp=(m.name) checked[m.enabled];
                                     (&m.name)
                                 }
-                                span class="tag mcp-url" title=(m.url) { (short_host(&m.url)) }
                                 div class="mcp-key-controls" {
                                     input
                                         type="password"
@@ -319,7 +335,7 @@ fn render_runtime(view: &PageView<'_>, chat_id: &str) -> Markup {
                 }
             }
             @if !view.builtin_tools.is_empty() || !view.mcp_views.is_empty() {
-                p class="runtime-hint" { "Tool choices are saved for all your chats." }
+                p class="runtime-hint" { "Project search is saved per folder. Other tool choices apply across chats." }
             }
             @if view.config.auth.enabled {
                 form class="runtime-actions" method="post" action="/auth/logout" {
@@ -340,12 +356,12 @@ fn is_visible_message(msg: &Message) -> bool {
     }
 }
 
-fn short_host(url: &str) -> &str {
-    let without_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    without_scheme.split('/').next().unwrap_or(without_scheme)
+fn search_scope_value(scope: SearchScope) -> &'static str {
+    match scope {
+        SearchScope::Off => "off",
+        SearchScope::Folder => "folder",
+        SearchScope::All => "all",
+    }
 }
 
 fn render_shared_file(chat_id: &str, sf: &SharedFile) -> Markup {
@@ -367,9 +383,14 @@ fn render_shared_file(chat_id: &str, sf: &SharedFile) -> Markup {
 
 fn render_folder(folder: &str, chats: &[ChatSummary], active_chat_id: &str) -> Markup {
     html! {
-        details class="folder" open {
+        details class="folder" data-folder=(folder) {
             summary {
-                span class="folder-name" { "📁 " (folder) }
+                span class="folder-name" {
+                    svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" {
+                        path d="M3 5h6l2 2h10v12H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" {}
+                    }
+                    (folder)
+                }
                 span class="folder-btns" {
                     button type="button" class="icon-btn" data-action="new-in-folder" data-folder=(folder) title="New chat in folder" { "+" }
                     button type="button" class="icon-btn" data-action="rename-folder" data-folder=(folder) title="Rename folder" { "✎" }
@@ -449,8 +470,8 @@ fn render_message(chat_id: &str, msg: &Message, following: &[Message], can_fork:
                 div class="msg-body" { (PreEscaped(rendered_html)) }
                 textarea class="msg-raw" hidden { (&msg.content) }
             }
-            @if msg.tool_calls.is_empty() {
-                div class="msg-actions" {
+            div class="msg-actions" {
+                @if msg.tool_calls.is_empty() {
                     button type="button" data-action="copy-msg" { "Copy" }
                     @if is_user {
                         button type="button" data-action="edit-msg" { "Edit" }
@@ -460,6 +481,7 @@ fn render_message(chat_id: &str, msg: &Message, following: &[Message], can_fork:
                         button type="button" data-action="fork-chat" { "Fork here" }
                     }
                 }
+                button type="button" class="danger" data-action="delete-msg" { "Delete" }
             }
         }
     }

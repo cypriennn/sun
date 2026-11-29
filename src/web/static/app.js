@@ -19,6 +19,7 @@
   const mainPane = $('main-pane'), sidebar = $('sidebar'), backdrop = $('backdrop'), menuBtn = $('menu-btn');
   const runtimePanel = $('runtime-panel'), runtimeBtn = $('runtime-btn'), runtimeError = $('runtime-error');
   const messagesEl = $('messages'), errorEl = $('error-banner');
+  const tokenEstimate = $('token-estimate');
   const form = $('composer'), input = $('prompt-input');
   const sendBtn = $('send-btn'), stopBtn = $('stop-btn');
   const attachBtn = $('attach-btn'), fileInput = $('file-input'), attSlot = $('attachment-slot');
@@ -31,6 +32,7 @@
   const tempToggle = $('temporary-chat');
   const schedules = $('schedules'), scheduleForm = $('schedule-form'), scheduleList = $('schedule-list');
   const titleInput = $('chat-title'), folderSelect = $('chat-folder');
+  const folderSearch = $('folder-search-scope');
   const sysInput = $('system-prompt'), saveSysBtn = $('save-sys');
   const newFolderBtn = $('new-folder-btn'), folderForm = $('folder-form'), folderNameInput = $('folder-name-input');
 
@@ -42,6 +44,13 @@
     runtimeError.hidden = !inRuntime || !msg;
   };
   const scrollBottom = () => { messagesEl.scrollTop = messagesEl.scrollHeight; };
+  const showEmptyState = () => {
+    if (!messagesEl.querySelector('.msg, #empty-state')) {
+      const empty = el('div', 'empty-state', app.dataset.welcomeMessage);
+      empty.id = 'empty-state';
+      messagesEl.append(empty);
+    }
+  };
   const flashBtn = (btn, label) => {
     const orig = btn.textContent;
     btn.textContent = label;
@@ -78,6 +87,8 @@
     controller?.abort();
     temporaryHistory = [];
     messagesEl.replaceChildren();
+    tokenEstimate.textContent = '0';
+    showEmptyState();
     input.value = '';
     sysInput.value = '';
   });
@@ -86,6 +97,7 @@
       tempToggle.checked = false;
       tempToggle.disabled = false;
       syncTemporary();
+      syncFolderSearch();
     }
   });
 
@@ -140,6 +152,29 @@
   };
 
   const pendingToolSaves = new Set();
+  const syncFolderSearch = () => {
+    if (!folderSearch) return;
+    const folder = temporaryMode ? '' : folderSelect?.value;
+    $('root-search-label').hidden = !!folder || temporaryMode;
+    $('folder-search').hidden = !folder;
+    folderSearch.value = folder ? folderSelect.selectedOptions[0].dataset.searchScope : 'off';
+  };
+  tempToggle.addEventListener('change', syncFolderSearch);
+  syncFolderSearch();
+  folderSearch?.addEventListener('change', async () => {
+    const option = folderSelect.selectedOptions[0], scope = folderSearch.value;
+    if (!option.value) return;
+    folderSearch.disabled = true;
+    const save = apiJson('/api/folders/search', 'PATCH', { name: option.value, scope });
+    pendingToolSaves.add(save);
+    try { await save; option.dataset.searchScope = scope; }
+    catch (err) { showError(err.message); }
+    finally {
+      pendingToolSaves.delete(save);
+      folderSearch.disabled = false;
+      syncFolderSearch();
+    }
+  });
   runtimePanel.addEventListener('change', async ({ target }) => {
     if (!target.matches('.tool-toggle, .mcp-toggle')) return;
     const { tool, mcp } = target.dataset;
@@ -210,24 +245,26 @@
     renderSharedItems(items);
   };
 
-  const activateChat = (id, title) => {
+  const activateChat = (id, title, folder) => {
     if (!chatId && id) {
       chatId = id;
       app.dataset.chatId = id;
       if (saveSysBtn) saveSysBtn.hidden = false;
       compactBtn.disabled = false;
       $('temporary-label').hidden = true;
+      if (folderSelect) folderSelect.value = folder || '';
+      syncFolderSearch();
       history.replaceState(null, '', `/c/${encodeURIComponent(id)}`);
     }
     if (title && titleInput) titleInput.value = title;
-    ensureSidebarEntry(id, title || 'New chat');
+    ensureSidebarEntry(id, title || 'New chat', folder);
   };
 
   const ensureChat = async () => {
     if (chatId) return chatId;
     const folder = folderSelect ? (folderSelect.value || null) : null;
     const created = await apiJson('/api/chats', 'POST', { folder });
-    activateChat(created.id, created.title);
+    activateChat(created.id, created.title, created.folder);
     return created.id;
   };
 
@@ -365,10 +402,15 @@
     });
   }
   if (folderSelect) {
+    let savedFolder = folderSelect.value;
     folderSelect.addEventListener('change', async () => {
-      if (!chatId) return;
-      try { await apiJson(`/api/chats/${encodeURIComponent(chatId)}`, 'PATCH', { folder: folderSelect.value }); location.reload(); }
-      catch (err) { showError(err.message); }
+      if (!chatId) { savedFolder = folderSelect.value; syncFolderSearch(); return; }
+      folderSelect.disabled = true;
+      const move = apiJson(`/api/chats/${encodeURIComponent(chatId)}`, 'PATCH', { folder: folderSelect.value });
+      pendingToolSaves.add(move);
+      try { await move; savedFolder = folderSelect.value; location.reload(); }
+      catch (err) { folderSelect.value = savedFolder; showError(err.message); }
+      finally { pendingToolSaves.delete(move); folderSelect.disabled = false; syncFolderSearch(); }
     });
   }
   if (saveSysBtn && sysInput) {
@@ -394,6 +436,7 @@
           createMsgNode('user', res.user_msg),
           createMsgNode('assistant', res.assistant_msg),
         );
+        tokenEstimate.textContent = res.estimated_tokens;
         scrollBottom();
       } catch (err) {
         showError(err.message);
@@ -549,11 +592,15 @@
 
     const actions = el('div', 'msg-actions');
     actions.hidden = pending;
+    const deleteBtn = el('button', 'danger', 'Delete');
+    deleteBtn.type = 'button';
+    deleteBtn.dataset.action = 'delete-msg';
     const mkAct = (act, txt) => { const b = el('button', '', txt); b.type = 'button'; b.dataset.action = act; return b; };
     actions.append(mkAct('copy-msg', 'Copy'));
     if (role === 'user') actions.append(mkAct('edit-msg', 'Edit'));
     actions.append(mkAct('retry-msg', 'Retry'));
     if (!temporaryMode && app.dataset.canFork === 'true') actions.append(mkAct('fork-chat', 'Fork here'));
+    actions.append(deleteBtn);
     art.append(label, card, actions);
     return art;
   };
@@ -574,11 +621,11 @@
     }
   };
 
-  const ensureSidebarEntry = (id, title) => {
+  const ensureSidebarEntry = (id, title, folder) => {
     const existing = document.querySelector(`.chat-item[data-chat-id="${CSS.escape(id)}"]`);
     if (existing) { existing.querySelector('.chat-link').textContent = title; return; }
-    const rootList = $('root-chats');
-    if (!rootList) return;
+    const list = folder ? document.querySelector(`.folder[data-folder="${CSS.escape(folder)}"] .folder-chats`) : $('root-chats');
+    if (!list) return;
     document.querySelectorAll('.chat-item.active').forEach((n) => n.classList.remove('active'));
     const row = el('div', 'chat-item active');
     row.dataset.chatId = id;
@@ -589,12 +636,14 @@
     del.type = 'button';
     del.dataset.action = 'delete-chat';
     del.dataset.id = id;
+    del.title = 'Delete chat';
     btns.append(del);
     row.append(a, btns);
-    rootList.prepend(row);
+    list.prepend(row);
   };
 
   const runStream = async (action, targetMsgEl) => {
+    if (controller) return;
     showError('');
     const emptyEl = $('empty-state');
     if (emptyEl) emptyEl.remove();
@@ -653,6 +702,7 @@
           buf = buf.slice(idx + 1);
           if (!line) continue;
           const ev = JSON.parse(line);
+          if (ev.estimated_tokens != null) tokenEstimate.textContent = ev.estimated_tokens;
           const follow = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 40;
           if (ev.type === 'init') {
             pendingReplyChat = ev.chat_id;
@@ -660,7 +710,7 @@
               const at = temporaryHistory.findIndex(({ id }) => id === action.message_id);
               if (at >= 0) temporaryHistory.length = at + (action.type === 'retry' && temporaryHistory[at].role === 'user' ? 1 : 0);
               if (ev.user_msg) temporaryHistory.push({ id: ev.user_msg.id, role: 'user', content: ev.user_msg.raw });
-            } else activateChat(ev.chat_id, ev.title);
+            } else activateChat(ev.chat_id, ev.title, ev.folder);
             if (action.type === 'send' && ev.user_msg) {
               messagesEl.append(createMsgNode('user', ev.user_msg));
             } else if (action.type === 'edit' && targetMsgEl && ev.user_msg) {
@@ -674,6 +724,11 @@
             appendAssistant(ev.assistant_id);
             scrollBottom();
           } else if (ev.type === 'continue') {
+            const actions = assistantEl?.querySelector('.msg-actions');
+            if (actions) {
+              actions.replaceChildren(actions.querySelector('[data-action="delete-msg"]'));
+              actions.hidden = false;
+            }
             appendAssistant(ev.assistant_id);
           } else if (ev.type === 'tool_start' && assistantEl) {
             updateReasoning(assistantEl, false);
@@ -715,6 +770,7 @@
           assistantEl.remove();
         }
       }
+      showEmptyState();
       controller = null;
       pendingReplyChat = '';
       if (!chatId && !temporaryHistory.length) tempToggle.disabled = false;
@@ -736,6 +792,23 @@
     if (act === 'copy-msg' && msgEl) {
       await navigator.clipboard.writeText(msgEl.querySelector('.msg-raw')?.value || '');
       flashBtn(btn, 'Copied');
+    } else if (act === 'delete-msg' && msgEl && !controller && (chatId || temporaryMode)) {
+      if (!confirm('Delete this message?')) return;
+      btn.disabled = true;
+      const id = msgEl.dataset.msgId;
+      try {
+        if (temporaryMode) {
+          temporaryHistory = temporaryHistory.filter((message) => message.id !== id);
+          const encoder = new TextEncoder();
+          const bytes = temporaryHistory.reduce((sum, message) => sum + encoder.encode(message.content).length, 0);
+          tokenEstimate.textContent = Math.ceil(bytes / 4);
+        } else {
+          const result = await apiJson(`/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(id)}`, 'DELETE');
+          tokenEstimate.textContent = result.estimated_tokens;
+        }
+        msgEl.remove();
+        showEmptyState();
+      } catch (err) { showError(err.message); btn.disabled = false; }
     } else if (act === 'fork-chat' && msgEl && chatId && !controller) {
       btn.disabled = true;
       try {
