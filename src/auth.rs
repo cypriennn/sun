@@ -446,6 +446,10 @@ pub fn check_origin(cfg: &AuthConfig, headers: &HeaderMap) -> Result<(), AppErro
     Ok(())
 }
 
+pub fn session_binding(headers: &HeaderMap) -> Option<[u8; 32]> {
+    extract_cookie(headers, SESSION_COOKIE).map(|sid| Sha256::digest(sid.as_bytes()).into())
+}
+
 fn cookie(cfg: &AuthConfig, name: &str, value: &str, ttl: u64) -> String {
     let secure = if cfg
         .redirect_url

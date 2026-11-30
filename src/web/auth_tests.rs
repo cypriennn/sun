@@ -2,7 +2,7 @@ use super::router;
 use crate::{
     auth::{ExtraClaims, derive_user_id},
     config::{Config, Secrets},
-    domain::UserContext,
+    domain::{UserContext, UserMcpState, UserState},
     state::AppState,
     storage::{Storage, new_id},
 };
@@ -799,4 +799,248 @@ system_prompt = "SRE_ONLY_PROMPT"
     app_server.abort();
     provider_server.abort();
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn mcp_oauth_uses_the_oidc_browser_and_refreshes_only_mcp_tokens() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (provider, provider_server) = provider().await;
+    let upstream = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("MCP listener");
+    let issuer = format!("http://{}", upstream.local_addr().expect("MCP address"));
+    let resource = format!("{issuer}/mcp");
+    let challenge = Arc::new(Mutex::new(String::new()));
+    let exchanges = Arc::new(Mutex::new(Vec::new()));
+    let app_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("app listener");
+    let base = format!("http://{}", app_listener.local_addr().expect("app address"));
+    let redirect = format!("{base}/auth/mcp/ops/callback");
+    let mock = Router::new()
+        .route("/mcp", post({
+            let challenge = format!("Bearer resource_metadata=\"{issuer}/resource-meta\", scope=\"tools:read\"");
+            move |headers: HeaderMap, Json(rpc): Json<Value>| {
+                let challenge = challenge.clone();
+                async move {
+                    let bearer = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
+                    let identity = match bearer {
+                        Some("Bearer mcp-fresh") => "oauth",
+                        Some("Bearer saved-key") => "key",
+                        _ => return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response(),
+                    };
+                    let id = rpc["id"].clone();
+                    let result = match rpc["method"].as_str() {
+                        Some("initialize") => json!({
+                            "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mock", "version": "1"}
+                        }),
+                        Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+                        Some("tools/list") => json!({"tools": [{"name": "whoami", "inputSchema": {"type": "object"}}]}),
+                        Some("tools/call") => json!({"content": [{"type": "text", "text": identity}]}),
+                        _ => return Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}})).into_response(),
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+                }
+            }
+        }))
+        .route("/resource-meta", get({
+            let document = json!({"resource": resource, "authorization_servers": [issuer], "scopes_supported": ["tools:write"]});
+            move || async move { Json(document) }
+        }))
+        .route("/.well-known/oauth-authorization-server", get({
+            let document = json!({
+                "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"), "code_challenge_methods_supported": ["S256"],
+                "authorization_response_iss_parameter_supported": true,
+            });
+            move || async move { Json(document) }
+        }))
+        .route("/token", post({
+            let (challenge, exchanges, resource, redirect) = (challenge.clone(), exchanges.clone(), resource.clone(), redirect.clone());
+            move |body: Bytes| async move {
+                let form: BTreeMap<_, _> = form_urlencoded::parse(&body).into_owned().collect();
+                assert_eq!(form["resource"], resource);
+                assert_eq!(form["client_id"], "mcp-client");
+                let grant = &form["grant_type"];
+                exchanges.lock().expect("exchanges").push(grant.clone());
+                if grant == "authorization_code" {
+                    assert_eq!(form["code"], "mcp-grant");
+                    assert_eq!(form["redirect_uri"], redirect);
+                    assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(&form["code_verifier"])), *challenge.lock().expect("challenge"));
+                    Json(json!({"token_type": "Bearer", "access_token": "mcp-expired", "expires_in": 1, "refresh_token": "mcp-refresh"}))
+                } else {
+                    assert_eq!(grant, "refresh_token");
+                    assert_eq!(form["refresh_token"], "mcp-refresh");
+                    Json(json!({"token_type": "Bearer", "access_token": "mcp-fresh", "expires_in": 3600}))
+                }
+            }
+        }));
+    let mock_server =
+        tokio::spawn(async move { axum::serve(upstream, mock).await.expect("MCP server") });
+    let dir = PathBuf::from(format!("/tmp/opencode/sun-mcp-oauth-{}", new_id()));
+    let config = Config::parse_toml(&format!(
+        r#"
+[server]
+data_dir = {dir:?}
+[llm]
+base_url = "https://llm.example.com/v1"
+[auth]
+enabled = true
+issuer_url = "{}"
+client_id = "sun-test"
+redirect_url = "{base}/auth/callback"
+[[mcp]]
+name = "ops"
+url = "{resource}"
+[mcp.oauth]
+issuer_url = "{issuer}"
+client_id = "mcp-client"
+"#,
+        provider.issuer
+    ))
+    .expect("config");
+    let state = AppState::new(
+        dir.join("config.toml"),
+        config,
+        Secrets {
+            llm_api_key: None,
+            oidc_client_secret: Some(CLIENT_SECRET.to_owned()),
+        },
+    )
+    .expect("state");
+    let app = router(state.clone());
+    let app_server =
+        tokio::spawn(async move { axum::serve(app_listener, app).await.expect("app server") });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let alice = sign_in(&client, &base, &provider, "alice").await;
+    let other_browser = sign_in(&client, &base, &provider, "alice").await;
+    let bob = sign_in(&client, &base, &provider, "bob").await;
+    let connect = format!("{base}/api/mcp/ops/oauth");
+    assert_eq!(
+        client
+            .post(&connect)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("anonymous connect")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = client
+        .post(&connect)
+        .header(header::COOKIE, &alice)
+        .json(&json!({"chat_id": "chat-123"}))
+        .send()
+        .await
+        .expect("connect");
+    let status = response.status();
+    let body: Value = response.json().await.expect("authorization URL response");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let url = Url::parse(body["url"].as_str().expect("URL")).expect("authorize URL");
+    let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["scope"], "tools:read");
+    assert_eq!(params["resource"], resource);
+    assert_eq!(params["redirect_uri"], redirect);
+    *challenge.lock().expect("challenge") = params["code_challenge"].clone();
+    let mut callback = Url::parse(&redirect).expect("callback URL");
+    callback
+        .query_pairs_mut()
+        .append_pair("code", "mcp-grant")
+        .append_pair("state", &params["state"])
+        .append_pair("iss", &issuer);
+    let complete = |cookie: &str| {
+        client
+            .get(callback.clone())
+            .header(header::COOKIE, cookie)
+            .send()
+    };
+    for wrong_browser in [&bob, &other_browser] {
+        assert_eq!(
+            complete(wrong_browser)
+                .await
+                .expect("wrong browser")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(exchanges.lock().expect("exchanges").is_empty());
+    let completed = complete(&alice).await.expect("authorized");
+    assert_eq!(completed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(completed.headers()[header::LOCATION], "/c/chat-123");
+    assert_eq!(
+        complete(&alice).await.expect("callback replay").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let uid = derive_user_id(&provider.issuer, "alice");
+    let servers = &state.config().mcp;
+    let mut prefs = UserState::default();
+    let (_, routes) = state
+        .mcp()
+        .discover_tools(&uid, servers, &prefs)
+        .await
+        .expect("OAuth discovery");
+    let route = &routes["mcp__ops__whoami"];
+    assert_eq!(
+        state
+            .mcp()
+            .execute_tool(route, "{}")
+            .await
+            .expect("OAuth result"),
+        "oauth"
+    );
+    assert_eq!(
+        *exchanges.lock().expect("exchanges"),
+        ["authorization_code", "refresh_token"]
+    );
+    let bob_uid = derive_user_id(&provider.issuer, "bob");
+    assert!(
+        state
+            .mcp()
+            .discover_tools(&bob_uid, servers, &prefs)
+            .await
+            .expect("Bob discovery")
+            .0
+            .is_empty()
+    );
+    prefs.mcp.insert(
+        "ops".to_owned(),
+        UserMcpState {
+            auth_key: Some("saved-key".to_owned()),
+            ..Default::default()
+        },
+    );
+    let (_, key_routes) = state
+        .mcp()
+        .discover_tools(&uid, servers, &prefs)
+        .await
+        .expect("bearer key override");
+    assert_eq!(
+        state
+            .mcp()
+            .execute_tool(&key_routes["mcp__ops__whoami"], "{}")
+            .await
+            .expect("key result"),
+        "key"
+    );
+
+    assert_eq!(
+        client
+            .delete(connect)
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .expect("disconnect")
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(state.mcp().execute_tool(route, "{}").await.is_err());
+    app_server.abort();
+    mock_server.abort();
+    provider_server.abort();
 }

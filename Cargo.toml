@@ -19,7 +19,7 @@ openidconnect = { version = "4.1", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 pulldown-latex = { version = "0.8", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls-no-provider", "stream"] }
-rmcp = { version = "3.10", default-features = false, features = ["client", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.10", default-features = false, features = ["auth", "client", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

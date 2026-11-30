@@ -4,6 +4,7 @@ mod auth;
 mod auth_tests;
 #[cfg(test)]
 mod builtin_tests;
+mod mcp_oauth;
 pub mod routes;
 pub mod views;
 
@@ -22,6 +23,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/mcp/{name}/callback", get(mcp_oauth::callback))
         .route("/", get(routes::index))
         .route("/c/{id}", get(routes::chat_page))
         .route("/healthz", get(routes::healthz))
@@ -37,6 +39,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/schedules/{id}", delete(routes::delete_schedule))
         .route("/api/mcp", post(routes::update_mcp))
+        .route(
+            "/api/mcp/{name}/oauth",
+            post(mcp_oauth::connect).delete(mcp_oauth::disconnect),
+        )
         .route("/api/chats", post(routes::create_chat))
         .route(
             "/api/chats/{id}",

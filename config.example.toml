@@ -69,11 +69,20 @@ ask_user = true
 search = false # Default for chats outside folders. Each folder has its own scope, initially off.
 current_location = false # Request consent to share approximate browser coordinates.
 
-# Streamable HTTP only. Users enter their own MCP credentials in the chat UI.
+# Streamable HTTP only. Users enter a bearer key or connect with OAuth in the chat UI.
 [[mcp]]
 name = "example-tools"
 url = "https://mcp.example.com/mcp"
 enabled_by_default = false
+
+# Optional: requires [auth] enabled. A saved bearer key takes precedence.
+# Pre-register the exact redirect URI on Sun's
+# OIDC origin, e.g. https://sun.example.com/auth/mcp/example-tools/callback.
+[mcp.oauth]
+issuer_url = "https://oauth.example.com"
+client_id = "sun-mcp"
+client_secret_env = "SUN_EXAMPLE_TOOLS_CLIENT_SECRET" # Only for confidential clients.
+scopes = ["tools:read"] # Fallback when the MCP server does not advertise scopes.
 
 # OIDC only. Matching groups override globals in alphabetical order; later values win.
 # Omit fields to inherit. Model and MCP lists replace earlier lists; allowlists filter

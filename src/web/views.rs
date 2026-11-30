@@ -16,6 +16,7 @@ pub struct McpViewItem {
     pub name: String,
     pub enabled: bool,
     pub has_key: bool,
+    pub oauth_connected: Option<bool>,
 }
 
 pub fn render_schedules(jobs: &[Job]) -> Markup {
@@ -328,6 +329,16 @@ fn render_runtime(view: &PageView<'_>, chat_id: &str) -> Markup {
                                         hidden[!m.has_key]
                                         aria-label="Clear auth key"
                                     { "×" }
+                                }
+                                @if let Some(connected) = m.oauth_connected {
+                                    div class="mcp-key-controls" {
+                                        button type="button" data-action="connect-mcp-oauth" data-mcp=(m.name) {
+                                            (if connected { "Reconnect OAuth" } else { "Connect with OAuth" })
+                                        }
+                                        @if connected {
+                                            button type="button" data-action="disconnect-mcp-oauth" data-mcp=(m.name) { "Disconnect" }
+                                        }
+                                    }
                                 }
                             }
                         }

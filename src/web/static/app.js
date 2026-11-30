@@ -853,6 +853,18 @@
         const inputEl = btn.closest('.mcp-row')?.querySelector('.mcp-key');
         if (inputEl) { inputEl.value = ''; inputEl.placeholder = 'Bearer auth key'; }
       } catch (err) { showError(err.message); }
+    } else if (act === 'connect-mcp-oauth' || act === 'disconnect-mcp-oauth') {
+      const url = `/api/mcp/${encodeURIComponent(btn.dataset.mcp)}/oauth`;
+      btn.disabled = true;
+      try {
+        if (act === 'connect-mcp-oauth') {
+          const result = await apiJson(url, 'POST', { chat_id: chatId || null });
+          location.assign(result.url);
+        } else {
+          await apiJson(url, 'DELETE');
+          location.reload();
+        }
+      } catch (err) { showError(err.message); btn.disabled = false; }
     } else if (act === 'attach-shared') {
       const name = btn.dataset.name;
       if (name && !staged.includes(name)) {

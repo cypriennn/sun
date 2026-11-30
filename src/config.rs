@@ -334,6 +334,17 @@ pub struct McpServerConfig {
     pub url: String,
     #[serde(default)]
     pub enabled_by_default: bool,
+    pub oauth: Option<McpOAuthConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    pub client_secret_env: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -518,7 +529,7 @@ fn validate_models(models: &[ModelConfig]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_mcp_servers(servers: &[McpServerConfig]) -> Result<(), AppError> {
+fn validate_mcp_servers(servers: &[McpServerConfig], oidc_enabled: bool) -> Result<(), AppError> {
     let mut seen = BTreeSet::new();
     for server in servers {
         let name = server.name.trim();
@@ -543,6 +554,24 @@ fn validate_mcp_servers(servers: &[McpServerConfig]) -> Result<(), AppError> {
                 "mcp server '{}' must use http:// or https:// streamable transport",
                 server.name
             )));
+        }
+        if let Some(oauth) = &server.oauth {
+            if !oidc_enabled {
+                return Err(AppError::BadRequest(format!(
+                    "mcp server '{name}' OAuth requires OIDC sign-in"
+                )));
+            }
+            let resource = reqwest::Url::parse(server.url.trim());
+            let issuer = reqwest::Url::parse(&oauth.issuer_url);
+            if name != server.name
+                || !resource.as_ref().is_ok_and(crate::auth::secure_url)
+                || !issuer.is_ok_and(|url| crate::auth::secure_url(&url) && url.query().is_none())
+                || oauth.client_id.trim().is_empty()
+            {
+                return Err(AppError::BadRequest(format!(
+                    "invalid OAuth configuration for MCP server '{name}': use an exact server name, HTTPS URLs (or loopback HTTP), and a client_id"
+                )));
+            }
         }
     }
     Ok(())
@@ -617,7 +646,7 @@ impl Config {
             }
         }
         validate_models(&self.llm.models)?;
-        validate_mcp_servers(&self.mcp)?;
+        validate_mcp_servers(&self.mcp, self.auth.enabled)?;
 
         for (gname, g) in &self.groups {
             if gname.trim().is_empty() {
@@ -641,7 +670,7 @@ impl Config {
                 validate_models(models)?;
             }
             if let Some(mcp) = &g.mcp {
-                validate_mcp_servers(mcp)?;
+                validate_mcp_servers(mcp, self.auth.enabled)?;
             }
         }
         Ok(())
@@ -649,18 +678,13 @@ impl Config {
 
     pub fn all_configured_mcp(&self) -> Vec<McpServerConfig> {
         let mut all = self.mcp.clone();
-        for g in self.groups.values() {
-            if let Some(gmcp) = &g.mcp {
-                for s in gmcp {
-                    if !all
-                        .iter()
-                        .any(|existing| existing.name == s.name && existing.url == s.url)
-                    {
-                        all.push(s.clone());
-                    }
-                }
-            }
-        }
+        all.extend(
+            self.groups
+                .values()
+                .filter_map(|g| g.mcp.as_ref())
+                .flatten()
+                .cloned(),
+        );
         all
     }
 
@@ -857,6 +881,37 @@ search = true
             "[llm]\nbase_url = \"https://api.openai.com/v1\"\n[[mcp]]\nname = \"ops\"\ntransport = \"sse\"\nurl = \"https://mcp.example.com\"\n",
         ] {
             assert!(Config::parse_toml(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_oauth_requires_oidc_and_secure_urls() {
+        let raw = r#"
+[auth]
+enabled = true
+issuer_url = "https://idp.example.com"
+client_id = "sun"
+redirect_url = "https://sun.example.com/auth/callback"
+[llm]
+base_url = "https://llm.example.com/v1"
+[[mcp]]
+name = "ops"
+url = "https://mcp.example.com/mcp"
+[mcp.oauth]
+issuer_url = "https://oauth.example.com"
+client_id = "sun-mcp"
+"#;
+        assert!(Config::parse_toml(raw).is_ok());
+        for (old, new) in [
+            ("enabled = true", "enabled = false"),
+            ("https://mcp.example.com", "http://mcp.example.com"),
+            ("https://oauth.example.com", "http://oauth.example.com"),
+            (
+                "client_id = \"sun-mcp\"",
+                "client_id = \"sun-mcp\"\nclient_secret = \"secret\"",
+            ),
+        ] {
+            assert!(Config::parse_toml(&raw.replace(old, new)).is_err());
         }
     }
 

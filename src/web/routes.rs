@@ -66,10 +66,14 @@ async fn render_chat_view(
         &user_state,
         chat.as_ref().and_then(|c| c.enabled_mcp.as_deref()),
     );
-    let mcp_views: Vec<McpViewItem> = effective
-        .mcp
-        .iter()
-        .map(|s| McpViewItem {
+    let mut mcp_views = Vec::with_capacity(effective.mcp.len());
+    for s in &effective.mcp {
+        let oauth_connected = if s.oauth.is_some() {
+            Some(state.mcp().oauth_connected(&user.user_id, s).await)
+        } else {
+            None
+        };
+        mcp_views.push(McpViewItem {
             name: s.name.clone(),
             enabled: active_mcp.iter().any(|a| a.name == s.name),
             has_key: user_state
@@ -77,8 +81,9 @@ async fn render_chat_view(
                 .get(&s.name)
                 .and_then(|u| clean_bearer(u.auth_key.as_deref()))
                 .is_some(),
-        })
-        .collect();
+            oauth_connected,
+        });
+    }
     let builtin_tools: Vec<_> = effective.builtin_tools(&user_state).collect();
 
     let (chosen, reasoning) = state.resolve_selection(
@@ -1023,7 +1028,7 @@ pub async fn stream_chat(
                 let output = if let Some(route) = mcp_routes.get(name) {
                     state
                         .mcp()
-                        .execute_tool(&user.user_id, route, &call.function.arguments)
+                        .execute_tool(route, &call.function.arguments)
                         .await
                         .unwrap_or_else(|e| format!("tool error: {e}"))
                 } else if let Some(&tool) = active_tools.iter().find(|tool| tool.name() == name) {

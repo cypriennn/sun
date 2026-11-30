@@ -280,13 +280,14 @@ impl AppState {
                             && (!prev.any_auto_discover()
                                 || prev.llm.base_url != new_cfg.llm.base_url);
                         let clear_discover = !new_cfg.any_auto_discover();
-                        if new_cfg.auth != prev.auth {
+                        let auth_changed = new_cfg.auth != prev.auth;
+                        if auth_changed {
                             state.inner.auth.invalidate().await;
                         }
                         state
                             .inner
                             .mcp
-                            .prune_stale_urls(&new_cfg.all_configured_mcp())
+                            .prune_stale(&new_cfg.all_configured_mcp(), auth_changed)
                             .await;
                         if let Ok(mut guard) = state.inner.config.write() {
                             *guard = Arc::new(new_cfg);
