@@ -232,9 +232,14 @@ impl McpHub {
                 .mcp
                 .get(&srv.name)
                 .and_then(|s| clean_bearer(s.auth_key.as_deref()));
-            let key = SessionKey::new(user_id, srv, auth);
             async move {
-                if key.uses_oauth() && !self.connections.lock().await.oauth.contains_key(&key) {
+                let connected = srv.oauth.is_some() && self.oauth_connected(user_id, srv).await;
+                let key = if connected {
+                    SessionKey::new(user_id, srv, None)
+                } else {
+                    SessionKey::new(user_id, srv, auth)
+                };
+                if key.uses_oauth() && !connected {
                     return Ok(None);
                 }
                 let tools = self.list_tools_for_server(&key).await?;

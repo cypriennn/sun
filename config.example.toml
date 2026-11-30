@@ -75,7 +75,7 @@ name = "example-tools"
 url = "https://mcp.example.com/mcp"
 enabled_by_default = false
 
-# Optional: requires [auth] enabled. A saved bearer key takes precedence.
+# Optional: requires [auth] enabled. A saved bearer key is used until OAuth is connected.
 # Pre-register the exact redirect URI on Sun's
 # OIDC origin, e.g. https://sun.example.com/auth/mcp/example-tools/callback.
 [mcp.oauth]

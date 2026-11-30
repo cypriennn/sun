@@ -1015,20 +1015,19 @@ client_id = "mcp-client"
             ..Default::default()
         },
     );
-    let (_, key_routes) = state
+    let (_, connected_routes) = state
         .mcp()
         .discover_tools(&uid, servers, &prefs)
         .await
-        .expect("bearer key override");
+        .expect("connected OAuth takes precedence");
     assert_eq!(
         state
             .mcp()
-            .execute_tool(&key_routes["mcp__ops__whoami"], "{}")
+            .execute_tool(&connected_routes["mcp__ops__whoami"], "{}")
             .await
-            .expect("key result"),
-        "key"
+            .expect("OAuth result with saved key"),
+        "oauth"
     );
-
     assert_eq!(
         client
             .delete(connect)
@@ -1039,6 +1038,20 @@ client_id = "mcp-client"
             .status(),
         StatusCode::NO_CONTENT
     );
+    let (_, key_routes) = state
+        .mcp()
+        .discover_tools(&uid, servers, &prefs)
+        .await
+        .expect("saved bearer key after disconnect");
+    assert_eq!(
+        state
+            .mcp()
+            .execute_tool(&key_routes["mcp__ops__whoami"], "{}")
+            .await
+            .expect("key result"),
+        "key"
+    );
+
     assert!(state.mcp().execute_tool(route, "{}").await.is_err());
     app_server.abort();
     mock_server.abort();
