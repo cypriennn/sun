@@ -17,6 +17,49 @@ pub struct Connect {
     chat_id: Option<String>,
 }
 
+pub async fn client_metadata(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let cfg = state.config();
+    if !cfg.auth.enabled
+        || !cfg.all_configured_mcp().iter().any(|server| {
+            server.name == name
+                && server
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|oauth| oauth.client_id.is_none())
+        })
+    {
+        return Err(AppError::NotFound(
+            "MCP client metadata unavailable".to_owned(),
+        ));
+    }
+    let redirect = callback_url(&cfg.auth, &name)?;
+    let client_id = redirect
+        .join("client.json")
+        .map_err(|_| AppError::Internal("invalid MCP client metadata URL".to_owned()))?;
+    Ok(Json(json!({
+        "client_id": client_id.as_str(),
+        "client_name": "Sun",
+        "redirect_uris": [redirect.as_str()],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "application_type": "web"
+    })))
+}
+
+fn callback_url(auth: &crate::config::AuthConfig, name: &str) -> Result<Url, AppError> {
+    let mut redirect = auth
+        .redirect_url
+        .as_deref()
+        .and_then(|url| Url::parse(url).ok())
+        .ok_or_else(|| AppError::Internal("missing OIDC redirect URL".to_owned()))?;
+    redirect.set_path(&format!("/auth/mcp/{name}/callback"));
+    Ok(redirect)
+}
+
 pub async fn connect(
     State(state): State<AppState>,
     user: UserContext,
@@ -26,14 +69,7 @@ pub async fn connect(
 ) -> Result<Json<Value>, AppError> {
     let server = oauth_server(&state, &user, &name)?;
     let browser = signed_in_browser(&headers)?;
-    let cfg = state.config();
-    let mut redirect = cfg
-        .auth
-        .redirect_url
-        .as_deref()
-        .and_then(|url| Url::parse(url).ok())
-        .ok_or_else(|| AppError::Internal("missing OIDC redirect URL".to_owned()))?;
-    redirect.set_path(&format!("/auth/mcp/{name}/callback"));
+    let redirect = callback_url(&state.config().auth, &name)?;
     let return_to = if let Some(id) = payload.chat_id {
         validate_id(&id)?;
         format!("/c/{id}")

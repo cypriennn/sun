@@ -341,8 +341,10 @@ pub struct McpServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct McpOAuthConfig {
     pub issuer_url: String,
-    pub client_id: String,
+    pub client_id: Option<String>,
     pub client_secret_env: Option<String>,
+    #[serde(default)]
+    pub allow_private_addresses: bool,
     #[serde(default)]
     pub scopes: Vec<String>,
 }
@@ -529,7 +531,7 @@ fn validate_models(models: &[ModelConfig]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_mcp_servers(servers: &[McpServerConfig], oidc_enabled: bool) -> Result<(), AppError> {
+fn validate_mcp_servers(servers: &[McpServerConfig], auth: &AuthConfig) -> Result<(), AppError> {
     let mut seen = BTreeSet::new();
     for server in servers {
         let name = server.name.trim();
@@ -556,7 +558,7 @@ fn validate_mcp_servers(servers: &[McpServerConfig], oidc_enabled: bool) -> Resu
             )));
         }
         if let Some(oauth) = &server.oauth {
-            if !oidc_enabled {
+            if !auth.enabled {
                 return Err(AppError::BadRequest(format!(
                     "mcp server '{name}' OAuth requires OIDC sign-in"
                 )));
@@ -566,10 +568,19 @@ fn validate_mcp_servers(servers: &[McpServerConfig], oidc_enabled: bool) -> Resu
             if name != server.name
                 || !resource.as_ref().is_ok_and(crate::auth::secure_url)
                 || !issuer.is_ok_and(|url| crate::auth::secure_url(&url) && url.query().is_none())
-                || oauth.client_id.trim().is_empty()
+                || oauth
+                    .client_id
+                    .as_ref()
+                    .is_some_and(|id| id.trim().is_empty())
+                || (oauth.client_secret_env.is_some() && oauth.client_id.is_none())
+                || (oauth.client_id.is_none()
+                    && !auth
+                        .redirect_url
+                        .as_deref()
+                        .is_some_and(|url| url.starts_with("https://")))
             {
                 return Err(AppError::BadRequest(format!(
-                    "invalid OAuth configuration for MCP server '{name}': use an exact server name, HTTPS URLs (or loopback HTTP), and a client_id"
+                    "invalid OAuth configuration for MCP server '{name}': use secure URLs and either an explicit client_id or an HTTPS Sun origin for client metadata"
                 )));
             }
         }
@@ -646,7 +657,7 @@ impl Config {
             }
         }
         validate_models(&self.llm.models)?;
-        validate_mcp_servers(&self.mcp, self.auth.enabled)?;
+        validate_mcp_servers(&self.mcp, &self.auth)?;
 
         for (gname, g) in &self.groups {
             if gname.trim().is_empty() {
@@ -670,7 +681,7 @@ impl Config {
                 validate_models(models)?;
             }
             if let Some(mcp) = &g.mcp {
-                validate_mcp_servers(mcp, self.auth.enabled)?;
+                validate_mcp_servers(mcp, &self.auth)?;
             }
         }
         Ok(())
@@ -902,6 +913,20 @@ issuer_url = "https://oauth.example.com"
 client_id = "sun-mcp"
 "#;
         assert!(Config::parse_toml(raw).is_ok());
+        let cimd = raw.replace("client_id = \"sun-mcp\"", "");
+        let cfg = Config::parse_toml(&cimd).expect("HTTPS Sun can publish client metadata");
+        assert!(
+            cfg.mcp[0]
+                .oauth
+                .as_ref()
+                .expect("OAuth")
+                .client_id
+                .is_none()
+        );
+        assert!(
+            Config::parse_toml(&cimd.replace("https://sun.example.com", "http://localhost"))
+                .is_err()
+        );
         for (old, new) in [
             ("enabled = true", "enabled = false"),
             ("https://mcp.example.com", "http://mcp.example.com"),

@@ -80,7 +80,8 @@ enabled_by_default = false
 # OIDC origin, e.g. https://sun.example.com/auth/mcp/example-tools/callback.
 [mcp.oauth]
 issuer_url = "https://oauth.example.com"
-client_id = "sun-mcp"
+client_id = "sun-mcp" # Omit for SilverBullet to publish an HTTPS client metadata document.
+# allow_private_addresses = false # Enable only for trusted servers with private DNS.
 client_secret_env = "SUN_EXAMPLE_TOOLS_CLIENT_SECRET" # Only for confidential clients.
 scopes = ["tools:read"] # Fallback when the MCP server does not advertise scopes.
 

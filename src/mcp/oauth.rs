@@ -156,9 +156,16 @@ async fn authorize(key: &SessionKey, redirect: Url) -> Result<AuthorizationSessi
     let failed = || AppError::Upstream(format!("mcp '{}' OAuth discovery failed", key.server));
     let issuer = Url::parse(&oauth.issuer_url).map_err(|_| failed())?;
 
-    let mut request = AuthorizationRequest::new(redirect.to_string())
-        .with_preregistered_client(&oauth.client_id)
-        .with_initial_scope_selection();
+    let mut request =
+        AuthorizationRequest::new(redirect.to_string()).with_initial_scope_selection();
+    if let Some(id) = &oauth.client_id {
+        request = request.with_preregistered_client(id);
+    } else {
+        let document = redirect.join("client.json").map_err(|_| failed())?;
+        request = request
+            .with_client_metadata_url(document.as_str())
+            .with_application_type("web");
+    }
     if let Some(env) = &oauth.client_secret_env {
         let secret = std::env::var(env)
             .ok()
@@ -172,9 +179,12 @@ async fn authorize(key: &SessionKey, redirect: Url) -> Result<AuthorizationSessi
         request = request.with_client_secret(secret);
     }
 
-    let mut manager = AuthorizationManager::new(key.url.as_str())
-        .await
-        .map_err(|_| failed())?;
+    let mut manager = if oauth.allow_private_addresses {
+        AuthorizationManager::new_allowing_private_addresses(key.url.as_str()).await
+    } else {
+        AuthorizationManager::new(key.url.as_str()).await
+    }
+    .map_err(|_| failed())?;
     let probe = connect(StreamableHttpClientTransport::from_config(
         key.transport_config(),
     ))
@@ -187,8 +197,42 @@ async fn authorize(key: &SessionKey, redirect: Url) -> Result<AuthorizationSessi
     let resolved = manager
         .resolve_metadata_from_challenge(challenge)
         .await
-        .map_err(|_| failed())?;
+        .map_err(|error| {
+            use rmcp::transport::AuthError;
+            let detail = match error {
+                AuthError::DiscoveryRequestFailed { .. } => {
+                    "metadata request failed (check DNS, TLS, proxy and private address policy)"
+                }
+                AuthError::ProtectedResourceMetadataInvalid { .. } => {
+                    "invalid protected resource metadata (check the public MCP URL)"
+                }
+                AuthError::AuthorizationServersUnavailable { .. } => {
+                    "advertised authorization server unavailable (check issuer URL, DNS and proxy)"
+                }
+                AuthError::AuthorizationServerMismatch { .. }
+                | AuthError::AuthorizationServerMissingIssuer { .. } => {
+                    "invalid authorization server issuer"
+                }
+                _ => "could not resolve authorization metadata",
+            };
+            AppError::Upstream(format!(
+                "mcp '{}' OAuth discovery failed: {detail}",
+                key.server
+            ))
+        })?;
     let metadata = resolved.metadata;
+    if oauth.client_id.is_none()
+        && metadata
+            .additional_fields
+            .get("client_id_metadata_document_supported")
+            .and_then(|value| value.as_bool())
+            != Some(true)
+    {
+        return Err(AppError::Upstream(format!(
+            "mcp '{}' OAuth issuer does not advertise client metadata support; configure a registered client_id",
+            key.server
+        )));
+    }
     // Only use the configured issuer and its origin for a pre-registered client.
     let issuer_matches = metadata
         .issuer

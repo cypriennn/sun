@@ -24,6 +24,10 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/mcp/{name}/callback", get(mcp_oauth::callback))
+        .route(
+            "/auth/mcp/{name}/client.json",
+            get(mcp_oauth::client_metadata),
+        )
         .route("/", get(routes::index))
         .route("/c/{id}", get(routes::chat_page))
         .route("/healthz", get(routes::healthz))
