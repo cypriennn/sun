@@ -57,6 +57,25 @@
     setTimeout(() => { btn.textContent = orig; }, 900);
   };
   const fmtBytes = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+  const fmtMsgTime = (value) => {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+  const setMsgTime = (node, value) => {
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return;
+    let time = node.querySelector('.msg-time');
+    if (!time) {
+      time = el('time', 'msg-time');
+      node.querySelector('.msg-role')?.append(time);
+    }
+    time.dateTime = d.toISOString();
+    time.textContent = fmtMsgTime(d);
+  };
+  for (const time of messagesEl.querySelectorAll('time.msg-time')) {
+    const text = fmtMsgTime(time.dateTime);
+    if (text) time.textContent = text;
+  }
   const fileHref = (cid, name) => `/api/chats/${encodeURIComponent(cid)}/files/${encodeURIComponent(name)}`;
 
   const apiJson = async (url, method, body, keepalive = false) => {
@@ -388,6 +407,26 @@
   });
   narrowLayout.addEventListener('change', () => { if (openDrawer) setDrawer(null, false); });
 
+  const openFoldersKey = 'sun-open-folders';
+  const readOpenFolders = () => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(openFoldersKey));
+      return Array.isArray(parsed) ? new Set(parsed) : null;
+    } catch { return null; }
+  };
+  const writeOpenFolders = (names) => {
+    try { localStorage.setItem(openFoldersKey, JSON.stringify([...names])); } catch {}
+  };
+  const saveOpenFolders = () => writeOpenFolders(
+    [...document.querySelectorAll('.folder[open]')].map((d) => d.dataset.folder),
+  );
+  {
+    const folders = [...document.querySelectorAll('.folder')];
+    const saved = readOpenFolders();
+    if (saved) for (const d of folders) d.open = saved.has(d.dataset.folder);
+    for (const d of folders) d.addEventListener('toggle', saveOpenFolders);
+  }
+
   if (newFolderBtn && folderForm) {
     newFolderBtn.addEventListener('click', () => {
       folderForm.hidden = !folderForm.hidden;
@@ -614,6 +653,7 @@
     if (!temporaryMode && app.dataset.canFork === 'true') actions.append(mkAct('fork-chat', 'Fork here'));
     actions.append(deleteBtn);
     art.append(label, card, actions);
+    if (msg.created_at != null) setMsgTime(art, msg.created_at);
     return art;
   };
 
@@ -634,10 +674,14 @@
   };
 
   const ensureSidebarEntry = (id, title, folder) => {
-    const existing = document.querySelector(`.chat-item[data-chat-id="${CSS.escape(id)}"]`);
-    if (existing) { existing.querySelector('.chat-link').textContent = title; return; }
     const list = folder ? document.querySelector(`.folder[data-folder="${CSS.escape(folder)}"] .folder-chats`) : $('root-chats');
     if (!list) return;
+    const existing = document.querySelector(`.chat-item[data-chat-id="${CSS.escape(id)}"]`);
+    if (existing) {
+      existing.querySelector('.chat-link').textContent = title;
+      list.prepend(existing);
+      return;
+    }
     document.querySelectorAll('.chat-item.active').forEach((n) => n.classList.remove('active'));
     const row = el('div', 'chat-item active');
     row.dataset.chatId = id;
@@ -666,7 +710,7 @@
     stopBtn.hidden = false;
     let assistantEl = null, toolEl = null, modelName = '';
     const appendAssistant = (id) => {
-      assistantEl = createMsgNode('assistant', { id, model_name: modelName }, true);
+      assistantEl = createMsgNode('assistant', { id, model_name: modelName, created_at: Date.now() }, true);
       messagesEl.append(assistantEl);
     };
     const finishTool = (output) => {
@@ -761,6 +805,7 @@
             assistantEl.querySelector('.msg-body').innerHTML = ev.html;
             updateReasoning(assistantEl, ev.type === 'render' && !ev.html, ev.reasoning);
             if (ev.type === 'done' && (ev.raw || ev.reasoning)) {
+              if (ev.created_at != null) setMsgTime(assistantEl, ev.created_at);
               if (temporaryMode) temporaryHistory.push({ id: ev.id, role: 'assistant', content: ev.raw });
               assistantEl.querySelector('.msg-raw').value = ev.raw;
               assistantEl.querySelector('.msg-actions').hidden = false;
@@ -900,19 +945,27 @@
       location.href = chatId === btn.dataset.id ? '/' : location.pathname;
     } else if (act === 'new-in-folder') {
       e.preventDefault(); e.stopPropagation();
-      const created = await apiJson('/api/chats', 'POST', { folder: btn.dataset.folder });
+      const folder = btn.dataset.folder;
+      const created = await apiJson('/api/chats', 'POST', { folder });
+      const open = readOpenFolders();
+      if (open) { open.add(folder); writeOpenFolders(open); }
       location.href = `/c/${encodeURIComponent(created.id)}`;
     } else if (act === 'rename-folder') {
       e.preventDefault(); e.stopPropagation();
       const oldName = btn.dataset.folder;
       const newName = prompt('Rename folder:', oldName);
       if (newName && newName.trim() && newName.trim() !== oldName) {
-        await apiJson('/api/folders', 'PATCH', { old_name: oldName, new_name: newName.trim() });
+        const nextName = newName.trim();
+        await apiJson('/api/folders', 'PATCH', { old_name: oldName, new_name: nextName });
+        const open = readOpenFolders();
+        if (open?.delete(oldName)) { open.add(nextName); writeOpenFolders(open); }
         location.reload();
       }
     } else if (act === 'delete-folder') {
       e.preventDefault(); e.stopPropagation();
       await apiJson('/api/folders', 'DELETE', { name: btn.dataset.folder });
+      const open = readOpenFolders();
+      if (open?.delete(btn.dataset.folder)) writeOpenFolders(open);
       location.reload();
     }
   });

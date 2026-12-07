@@ -191,10 +191,11 @@ impl Storage {
         }
 
         let idx_path = self.user_dir(user_id)?.join("index.json");
-        let loaded = match Self::read_json::<UserIndex>(&idx_path).await? {
+        let mut loaded = match Self::read_json::<UserIndex>(&idx_path).await? {
             Some(idx) => idx,
             None => self.rebuild_index(user_id).await?,
         };
+        loaded.chats.sort_by_key(|a| Reverse(a.updated_at));
 
         self.indices
             .write()

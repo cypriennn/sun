@@ -1528,4 +1528,216 @@ id = "vision-1"
 
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
     }
+
+    #[tokio::test]
+    async fn renders_message_timestamps_orders_latest_prompted_chat_first_and_keeps_active_folder_open()
+     {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let mock_upstream = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |AxumState(store): AxumState<Arc<Mutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| async move {
+                        store.lock().expect("lock").push(body);
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Ack\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+                    },
+                ),
+            )
+            .with_state(captured_clone);
+
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let llm_addr = llm_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(llm_listener, mock_upstream).await;
+        });
+
+        let work_dir = PathBuf::from(format!("/tmp/opencode/sun-ui-{}", new_id()));
+        tokio::fs::create_dir_all(&work_dir).await.expect("mkdir");
+        let cfg_path = work_dir.join("config.toml");
+        let data_dir = work_dir.join("data");
+
+        let toml = format!(
+            r##"[server]
+bind = "127.0.0.1:0"
+data_dir = "{}"
+
+[llm]
+base_url = "http://{}/v1"
+default_model = "fast-1"
+
+[[llm.models]]
+id = "fast-1"
+name = "Fast One"
+"##,
+            data_dir.display(),
+            llm_addr
+        );
+        tokio::fs::write(&cfg_path, &toml).await.expect("write cfg");
+        let cfg = Config::load(&cfg_path).await.expect("load cfg");
+        let secrets = Secrets {
+            llm_api_key: None,
+            oidc_client_secret: None,
+        };
+        let state = AppState::new(cfg_path, cfg, secrets).expect("state");
+
+        let app_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+        let app_addr = app_listener.local_addr().expect("app addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(app_listener, router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{app_addr}");
+
+        let prompt = |chat_id: Option<String>, text: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let raw = client
+                    .post(format!("{base}/api/stream"))
+                    .json(&json!({
+                        "chat_id": chat_id,
+                        "model": "fast-1",
+                        "action": { "type": "send", "content": text }
+                    }))
+                    .send()
+                    .await
+                    .expect("stream")
+                    .error_for_status()
+                    .expect("ok")
+                    .text()
+                    .await
+                    .expect("text");
+                raw.lines()
+                    .map(|line| serde_json::from_str::<Value>(line).expect("json"))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let first_events = prompt(None, "First chat prompt".to_owned()).await;
+        let chat_a = first_events[0]["chat_id"]
+            .as_str()
+            .expect("chat_a")
+            .to_owned();
+        assert!(first_events[0]["user_msg"]["created_at"].as_u64().is_some());
+        let first_done = first_events
+            .iter()
+            .find(|e| e["type"] == "done")
+            .expect("done");
+        assert!(first_done["created_at"].as_u64().is_some());
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let second_events = prompt(None, "Second chat prompt".to_owned()).await;
+        let chat_b = second_events[0]["chat_id"]
+            .as_str()
+            .expect("chat_b")
+            .to_owned();
+
+        // Patching an older chat's title must not jump it ahead of the latest prompted chat.
+        assert_eq!(
+            client
+                .patch(format!("{base}/api/chats/{chat_a}"))
+                .json(&json!({ "title": "Renamed A" }))
+                .send()
+                .await
+                .expect("patch")
+                .status(),
+            StatusCode::OK
+        );
+        let home = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("home")
+            .text()
+            .await
+            .expect("html");
+        assert!(
+            home.find(&format!("data-chat-id=\"{chat_b}\""))
+                < home.find(&format!("data-chat-id=\"{chat_a}\""))
+        );
+
+        // Prompting the older chat moves it to the top of the sidebar.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        prompt(Some(chat_a.clone()), "Follow up on A".to_owned()).await;
+        let home_after = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("home after")
+            .text()
+            .await
+            .expect("html");
+        assert!(
+            home_after.find(&format!("data-chat-id=\"{chat_a}\""))
+                < home_after.find(&format!("data-chat-id=\"{chat_b}\""))
+        );
+
+        // Timestamps appear on rendered messages and are never injected into the LLM prompt.
+        let page_a = client
+            .get(format!("{base}/c/{chat_a}"))
+            .send()
+            .await
+            .expect("chat a")
+            .text()
+            .await
+            .expect("html");
+        assert_eq!(
+            page_a
+                .matches("<time class=\"msg-time\" datetime=\"")
+                .count(),
+            4
+        );
+        {
+            let calls = captured.lock().expect("lock");
+            assert_eq!(calls[0]["messages"][0]["content"], "First chat prompt");
+            assert_eq!(calls[2]["messages"][0]["content"], "First chat prompt");
+            assert_eq!(calls[2]["messages"][1]["content"], "Ack");
+            assert_eq!(calls[2]["messages"][2]["content"], "Follow up on A");
+        }
+
+        // Active chat's folder renders open while unrelated folders render closed.
+        for folder in ["ops", "other"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}/api/folders"))
+                    .json(&json!({ "name": folder }))
+                    .send()
+                    .await
+                    .expect("create folder")
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            client
+                .patch(format!("{base}/api/chats/{chat_a}"))
+                .json(&json!({ "folder": "ops" }))
+                .send()
+                .await
+                .expect("move chat")
+                .status(),
+            StatusCode::OK
+        );
+        let folder_page = client
+            .get(format!("{base}/c/{chat_a}"))
+            .send()
+            .await
+            .expect("folder page")
+            .text()
+            .await
+            .expect("html");
+        assert!(folder_page.contains("<details class=\"folder\" data-folder=\"ops\" open>"));
+        assert!(folder_page.contains("<details class=\"folder\" data-folder=\"other\">"));
+
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+    }
 }

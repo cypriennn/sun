@@ -9,6 +9,7 @@ use crate::{
     storage::SidebarData,
     web::assets::brand_icon_url,
 };
+use chrono::{DateTime, SecondsFormat};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use std::borrow::Cow;
 
@@ -393,8 +394,12 @@ fn render_shared_file(chat_id: &str, sf: &SharedFile) -> Markup {
 }
 
 fn render_folder(folder: &str, chats: &[ChatSummary], active_chat_id: &str) -> Markup {
+    let has_active = !active_chat_id.is_empty()
+        && chats
+            .iter()
+            .any(|c| c.folder.as_deref() == Some(folder) && c.id == active_chat_id);
     html! {
-        details class="folder" data-folder=(folder) {
+        details class="folder" data-folder=(folder) open[has_active] {
             summary {
                 span class="folder-name" {
                     svg class="folder-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" {
@@ -452,6 +457,9 @@ fn render_message(chat_id: &str, msg: &Message, following: &[Message], can_fork:
                 (role_label)
                 @if let Some(name) = &msg.model_name {
                     span class="msg-model" { " (" (name) ")" }
+                }
+                @if let Some(ts) = render_timestamp(msg.created_at) {
+                    (ts)
                 }
             }
             div class="msg-card" {
@@ -529,6 +537,16 @@ pub(super) fn tool_preview(text: &str) -> Cow<'_, str> {
             &text[..text.floor_char_boundary(LIMIT)]
         ))
     }
+}
+
+fn render_timestamp(created_at: u64) -> Option<Markup> {
+    let dt = i64::try_from(created_at)
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)?;
+    let iso = dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+    Some(html! {
+        time class="msg-time" datetime=(iso) { (dt.format("%b %-d, %H:%M")) }
+    })
 }
 
 fn render_attachment(chat_id: &str, att: &Attachment) -> Markup {
