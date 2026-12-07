@@ -268,33 +268,45 @@
     return created.id;
   };
 
-  const uploadFiles = async (files, stageForMsg) => {
-    if (!files || !files.length) return;
+  let uploadQueue = Promise.resolve();
+  let activeUploads = 0;
+
+  const uploadFiles = (files, stageForMsg) => {
+    const batch = [...(files || [])];
+    if (!batch.length) return;
     if (temporaryMode) { showError('Temporary chats do not support attachments.'); return; }
+    activeUploads += 1;
     tempToggle.disabled = true;
-    showError('');
-    const prevTxt = attachBtn.textContent;
+    sendBtn.disabled = true;
     attachBtn.textContent = '…';
-    try {
-      const fd = new FormData();
-      for (const f of files) fd.append('file', f);
-      const id = await ensureChat();
-      const res = await fetch(`/api/chats/${encodeURIComponent(id)}/files`, { method: 'POST', body: fd });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (stageForMsg) {
-        for (const sf of data) if (!staged.includes(sf.name)) staged.push(sf.name);
-        renderStaged();
-      } else if (sharedBar) {
-        sharedBar.open = true;
+    uploadQueue = uploadQueue.then(async () => {
+      showError('');
+      try {
+        const id = await ensureChat();
+        const fd = new FormData();
+        for (const f of batch) fd.append('file', f);
+        const res = await fetch(`/api/chats/${encodeURIComponent(id)}/files`, { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (stageForMsg) {
+          for (const sf of data) if (!staged.includes(sf.name)) staged.push(sf.name);
+          renderStaged();
+        } else if (sharedBar) {
+          sharedBar.open = true;
+        }
+        await refreshShared();
+      } catch (err) {
+        showError(err.message);
+        if (chatId) await refreshShared().catch(() => {});
+      } finally {
+        activeUploads -= 1;
+        if (!activeUploads) {
+          attachBtn.textContent = '+';
+          sendBtn.disabled = false;
+          if (!controller && !chatId) tempToggle.disabled = false;
+        }
       }
-      await refreshShared();
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      attachBtn.textContent = prevTxt;
-      if (!controller && !chatId) tempToggle.disabled = false;
-    }
+    });
   };
 
   if (attachBtn && fileInput) {
@@ -911,7 +923,7 @@
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (controller) return;
+      if (controller || activeUploads) return;
       const content = input.value.trim();
       if (!content && !staged.length) return;
       const attachments = [...staged];

@@ -6,8 +6,9 @@ use crate::{
 };
 use axum::extract::Multipart;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use sha2::{Digest, Sha256};
 use std::{
-    cmp::Reverse,
+    collections::HashSet,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -216,6 +217,126 @@ async fn classify_stored_file(
     (mime, kind)
 }
 
+struct ExistingFile {
+    name: String,
+    size: u64,
+    updated_at: u64,
+    hash: Option<[u8; 32]>,
+}
+
+fn file_updated_at(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn numbered_filename(safe_name: &str, n: usize) -> String {
+    let suffix = format!("-{n}");
+    if let Some((stem, ext)) = safe_name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+    {
+        let keep = 128_usize.saturating_sub(suffix.len() + 1 + ext.chars().count());
+        let short_stem: String = stem.chars().take(keep).collect();
+        return format!("{short_stem}{suffix}.{ext}");
+    }
+    let keep = 128_usize.saturating_sub(suffix.len());
+    let short_base: String = safe_name.chars().take(keep).collect();
+    format!("{short_base}{suffix}")
+}
+
+fn unique_filename(safe_name: &str, used: &HashSet<String>) -> String {
+    if !used.contains(safe_name) {
+        return safe_name.to_owned();
+    }
+    for n in 2_usize.. {
+        let candidate = numbered_filename(safe_name, n);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("finite set of existing filenames")
+}
+
+async fn load_existing_files(
+    shared_dir: &Path,
+) -> Result<(Vec<ExistingFile>, HashSet<String>), AppError> {
+    let mut existing = Vec::new();
+    let mut used = HashSet::new();
+    let mut dir = tokio::fs::read_dir(shared_dir).await?;
+    while let Some(entry) = dir.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = entry.metadata().await?;
+        if !meta.is_file() {
+            continue;
+        }
+        used.insert(name.clone());
+        existing.push(ExistingFile {
+            name,
+            size: meta.len(),
+            updated_at: file_updated_at(&meta),
+            hash: None,
+        });
+    }
+    Ok((existing, used))
+}
+
+async fn hash_file(path: &Path) -> Result<[u8; 32], AppError> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 16_384];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+async fn entry_hash(shared_dir: &Path, entry: &mut ExistingFile) -> Result<[u8; 32], AppError> {
+    if let Some(hash) = entry.hash {
+        return Ok(hash);
+    }
+    let hash = hash_file(&shared_dir.join(&entry.name)).await?;
+    entry.hash = Some(hash);
+    Ok(hash)
+}
+
+async fn find_duplicate(
+    shared_dir: &Path,
+    existing: &mut [ExistingFile],
+    preferred_name: &str,
+    size: u64,
+    digest: &[u8; 32],
+) -> Result<Option<(String, u64, u64)>, AppError> {
+    let preferred_idx = existing
+        .iter()
+        .position(|e| e.size == size && e.name == preferred_name);
+    if let Some(idx) = preferred_idx
+        && entry_hash(shared_dir, &mut existing[idx]).await? == *digest
+    {
+        let e = &existing[idx];
+        return Ok(Some((e.name.clone(), e.size, e.updated_at)));
+    }
+    for (idx, entry) in existing.iter_mut().enumerate() {
+        if Some(idx) == preferred_idx || entry.size != size {
+            continue;
+        }
+        if entry_hash(shared_dir, entry).await? == *digest {
+            return Ok(Some((entry.name.clone(), entry.size, entry.updated_at)));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn upload_multipart(
     storage: &Storage,
     user_id: &str,
@@ -229,6 +350,7 @@ pub async fn upload_multipart(
     tokio::fs::create_dir_all(&shared_dir).await?;
     tokio::fs::create_dir_all(&extracted_dir).await?;
 
+    let (mut existing, mut used_names) = load_existing_files(&shared_dir).await?;
     let mut uploaded = Vec::new();
 
     while let Some(mut field) = multipart.next_field().await? {
@@ -242,6 +364,7 @@ pub async fn upload_multipart(
         let mut file = tokio::fs::File::create(&tmp_path).await?;
         let mut size: u64 = 0;
         let mut head = Vec::with_capacity(64);
+        let mut hasher = Sha256::new();
 
         let stream_res: Result<(), AppError> = async {
             while let Some(chunk) = field.chunk().await? {
@@ -255,6 +378,7 @@ pub async fn upload_multipart(
                     let take = (64 - head.len()).min(chunk.len());
                     head.extend_from_slice(&chunk[..take]);
                 }
+                hasher.update(&chunk);
                 file.write_all(&chunk).await?;
             }
             file.flush().await?;
@@ -268,17 +392,46 @@ pub async fn upload_multipart(
             return Err(err);
         }
 
-        let final_path = shared_dir.join(&safe_name);
-        tokio::fs::rename(&tmp_path, &final_path).await?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        let duplicate =
+            match find_duplicate(&shared_dir, &mut existing, &safe_name, size, &digest).await {
+                Ok(found) => found,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(err);
+                }
+            };
+        if let Some((dup_name, dup_size, dup_updated_at)) = duplicate {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            if !uploaded.iter().any(|f: &SharedFile| f.name == dup_name) {
+                let (mime_type, kind) =
+                    classify_stored_file(&dup_name, &head, &extracted_dir).await;
+                uploaded.push(SharedFile {
+                    name: dup_name,
+                    mime_type,
+                    size: dup_size,
+                    kind,
+                    updated_at: dup_updated_at,
+                });
+            }
+            continue;
+        }
 
-        let cache_path = extracted_cache_path(&extracted_dir, &safe_name);
+        let final_name = unique_filename(&safe_name, &used_names);
+        let final_path = shared_dir.join(&final_name);
+        if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
+
+        let cache_path = extracted_cache_path(&extracted_dir, &final_name);
         let (mime_type, kind) = if let Some(img_mime) =
-            detect_image_mime(&safe_name, declared_mime.as_deref(), &head)
+            detect_image_mime(&final_name, declared_mime.as_deref(), &head)
         {
             let _ = tokio::fs::remove_file(&cache_path).await;
             (img_mime, AttachmentKind::Image)
         } else {
-            let mime = guess_non_image_mime(&safe_name, declared_mime.as_deref());
+            let mime = guess_non_image_mime(&final_name, declared_mime.as_deref());
             if let Some(text) = extract_document_text(&final_path).await {
                 let tmp_txt = extracted_dir.join(format!(".ext.{}.tmp", new_id()));
                 tokio::fs::write(&tmp_txt, text.as_bytes()).await?;
@@ -290,12 +443,20 @@ pub async fn upload_multipart(
             }
         };
 
+        let updated_at = now_millis();
+        used_names.insert(final_name.clone());
+        existing.push(ExistingFile {
+            name: final_name.clone(),
+            size,
+            updated_at,
+            hash: Some(digest),
+        });
         uploaded.push(SharedFile {
-            name: safe_name,
+            name: final_name,
             mime_type,
             size,
             kind,
-            updated_at: now_millis(),
+            updated_at,
         });
     }
 
@@ -330,12 +491,7 @@ pub async fn list_shared_files(
             continue;
         }
         let head = read_head(&entry.path()).await;
-        let updated_at = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let updated_at = file_updated_at(&meta);
         let (mime_type, kind) = classify_stored_file(&name, &head, &extracted_dir).await;
 
         items.push(SharedFile {
@@ -347,7 +503,11 @@ pub async fn list_shared_files(
         });
     }
 
-    items.sort_by_key(|f| Reverse(f.updated_at));
+    items.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(items)
 }
 
@@ -620,6 +780,30 @@ mod tests {
             "passwd"
         );
         assert!(sanitize_filename("...").is_err());
+    }
+
+    #[test]
+    fn generates_unique_valid_filenames_within_length_limit() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_filename("image.png", &used), "image.png");
+        used.insert("image.png".to_owned());
+        assert_eq!(unique_filename("image.png", &used), "image-2.png");
+        used.insert("image-2.png".to_owned());
+        assert_eq!(unique_filename("image.png", &used), "image-3.png");
+
+        used.insert("README".to_owned());
+        assert_eq!(unique_filename("README", &used), "README-2");
+
+        used.insert("archive.tar.gz".to_owned());
+        assert_eq!(unique_filename("archive.tar.gz", &used), "archive.tar-2.gz");
+
+        let long_name = format!("{}.png", "é".repeat(124));
+        assert_eq!(sanitize_filename(&long_name).expect("long"), long_name);
+        used.insert(long_name.clone());
+        let renamed = unique_filename(&long_name, &used);
+        assert!(renamed.ends_with("-2.png"));
+        assert!(renamed.chars().count() <= 128);
+        assert_eq!(sanitize_filename(&renamed).expect("roundtrip"), renamed);
     }
 
     #[tokio::test]

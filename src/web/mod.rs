@@ -1288,4 +1288,244 @@ id = "m1"
 
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
     }
+
+    #[tokio::test]
+    async fn manages_duplicate_filenames_deduplicates_exact_files_and_supports_bulk_imports() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let mock_llm = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |AxumState(store): AxumState<Arc<Mutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| async move {
+                        store.lock().expect("lock").push(body);
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"seen\"}}]}\n\ndata: [DONE]\n\n",
+                        )
+                    },
+                ),
+            )
+            .with_state(captured_clone);
+
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind llm");
+        let llm_addr = llm_listener.local_addr().expect("llm addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(llm_listener, mock_llm).await;
+        });
+
+        let work_dir = PathBuf::from(format!("/tmp/opencode/sun-dups-{}", new_id()));
+        tokio::fs::create_dir_all(&work_dir).await.expect("mkdir");
+        let cfg_path = work_dir.join("config.toml");
+        let data_dir = work_dir.join("data");
+
+        let cfg_toml = format!(
+            r##"[server]
+bind = "127.0.0.1:0"
+data_dir = "{}"
+
+[llm]
+base_url = "http://{}/v1"
+
+[[llm.models]]
+id = "vision-1"
+"##,
+            data_dir.display(),
+            llm_addr
+        );
+        tokio::fs::write(&cfg_path, &cfg_toml)
+            .await
+            .expect("write cfg");
+
+        let cfg = Config::load(&cfg_path).await.expect("load cfg");
+        let secrets = Secrets {
+            llm_api_key: None,
+            oidc_client_secret: None,
+        };
+        let state = AppState::new(cfg_path, cfg, secrets).expect("state");
+        let app_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+        let app_addr = app_listener.local_addr().expect("app addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(app_listener, router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{app_addr}");
+
+        let created: Value = client
+            .post(format!("{base}/api/chats"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("create chat")
+            .json()
+            .await
+            .expect("chat json");
+        let chat_id = created["id"].as_str().expect("chat id");
+
+        let img_a = b"\x89PNG\r\n\x1a\nAAAA";
+        let img_b = b"\x89PNG\r\n\x1a\nBBBB";
+        let img_c = b"\x89PNG\r\n\x1a\nCCCC";
+
+        // Same batch: two different image.png + an exact duplicate of the first.
+        let (ct, body) = build_multipart(&[
+            ("image.png", "image/png", img_a),
+            ("image.png", "image/png", img_b),
+            ("image.png", "image/png", img_a),
+        ]);
+        let first_up: Vec<Value> = client
+            .post(format!("{base}/api/chats/{chat_id}/files"))
+            .header(header::CONTENT_TYPE, ct)
+            .body(body)
+            .send()
+            .await
+            .expect("first upload")
+            .error_for_status()
+            .expect("ok")
+            .json()
+            .await
+            .expect("json");
+        let first_names: Vec<_> = first_up.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert_eq!(first_names, ["image.png", "image-2.png"]);
+
+        // Subsequent upload: exact duplicate (same name), exact duplicate (different name), and a third distinct image.png.
+        let (ct, body) = build_multipart(&[
+            ("image.png", "image/png", img_a),
+            ("copy-of-b.png", "image/png", img_b),
+            ("image.png", "image/png", img_c),
+        ]);
+        let second_up: Vec<Value> = client
+            .post(format!("{base}/api/chats/{chat_id}/files"))
+            .header(header::CONTENT_TYPE, ct)
+            .body(body)
+            .send()
+            .await
+            .expect("second upload")
+            .error_for_status()
+            .expect("ok")
+            .json()
+            .await
+            .expect("json");
+        let second_names: Vec<_> = second_up
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        assert_eq!(second_names, ["image.png", "image-2.png", "image-3.png"]);
+
+        // Verify none of the earlier files were overwritten or merged.
+        for (name, expected) in [
+            ("image.png", img_a.as_slice()),
+            ("image-2.png", img_b.as_slice()),
+            ("image-3.png", img_c.as_slice()),
+        ] {
+            let bytes = client
+                .get(format!("{base}/api/chats/{chat_id}/files/{name}"))
+                .send()
+                .await
+                .expect("download")
+                .error_for_status()
+                .expect("200")
+                .bytes()
+                .await
+                .expect("bytes");
+            assert_eq!(bytes.as_ref(), expected);
+        }
+
+        // Send a message referencing two same-origin-name images and verify both distinct images reach the model.
+        let stream_body = client
+            .post(format!("{base}/api/stream"))
+            .json(&json!({
+                "chat_id": chat_id,
+                "model": "vision-1",
+                "action": {
+                    "type": "send",
+                    "content": "Compare both",
+                    "attachments": ["image.png", "image-2.png"]
+                }
+            }))
+            .send()
+            .await
+            .expect("stream")
+            .text()
+            .await
+            .expect("drain");
+        assert!(stream_body.contains("\"type\":\"done\""));
+        {
+            let calls = captured.lock().expect("lock");
+            let content = calls[0]["messages"][0]["content"]
+                .as_array()
+                .expect("multimodal content");
+            let urls: Vec<_> = content
+                .iter()
+                .filter_map(|p| p["image_url"]["url"].as_str())
+                .collect();
+            assert_eq!(urls.len(), 2);
+            assert_ne!(urls[0], urls[1]);
+        }
+
+        // Bulk import: 30 distinct images named image.png + 5 exact duplicates + 20 distinct notes.txt.
+        let mut bulk_bufs: Vec<(&str, &str, Vec<u8>)> = Vec::new();
+        for i in 0..30_u32 {
+            let mut png = b"\x89PNG\r\n\x1a\nBULK-".to_vec();
+            png.extend_from_slice(&i.to_be_bytes());
+            bulk_bufs.push(("image.png", "image/png", png));
+        }
+        for _ in 0..5 {
+            bulk_bufs.push(("image.png", "image/png", img_c.to_vec()));
+        }
+        for i in 0..20_u32 {
+            bulk_bufs.push((
+                "notes.txt",
+                "text/plain",
+                format!("note payload #{i}").into_bytes(),
+            ));
+        }
+        let bulk_refs: Vec<(&str, &str, &[u8])> = bulk_bufs
+            .iter()
+            .map(|(n, m, b)| (*n, *m, b.as_slice()))
+            .collect();
+        let (ct, body) = build_multipart(&bulk_refs);
+        let bulk_up: Vec<Value> = client
+            .post(format!("{base}/api/chats/{chat_id}/files"))
+            .header(header::CONTENT_TYPE, ct)
+            .body(body)
+            .send()
+            .await
+            .expect("bulk upload")
+            .error_for_status()
+            .expect("ok")
+            .json()
+            .await
+            .expect("json");
+        // 30 new images + 1 reused image-3.png + 20 new text files = 51 unique files returned.
+        assert_eq!(bulk_up.len(), 51);
+
+        let all_files: Vec<Value> = client
+            .get(format!("{base}/api/chats/{chat_id}/files"))
+            .send()
+            .await
+            .expect("list files")
+            .json()
+            .await
+            .expect("list json");
+        // 3 initial images + 30 new images + 20 text files = 53 stored files total (no duplicates).
+        assert_eq!(all_files.len(), 53);
+
+        let last_note = client
+            .get(format!("{base}/api/chats/{chat_id}/files/notes-20.txt"))
+            .send()
+            .await
+            .expect("dl notes-20")
+            .error_for_status()
+            .expect("200")
+            .text()
+            .await
+            .expect("text");
+        assert_eq!(last_note, "note payload #19");
+
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+    }
 }
