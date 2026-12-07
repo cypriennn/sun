@@ -220,6 +220,8 @@ pub struct LlmConfig {
     #[serde(default)]
     pub max_m_tokens: Option<f64>,
     #[serde(default)]
+    pub max_tool_rounds: Option<u32>,
+    #[serde(default)]
     pub models: Vec<ModelConfig>,
 }
 
@@ -371,6 +373,8 @@ pub struct GroupConfig {
     #[serde(default)]
     pub max_m_tokens: Option<f64>,
     #[serde(default)]
+    pub max_tool_rounds: Option<u32>,
+    #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
     pub auto_discover_models: Option<bool>,
@@ -396,6 +400,7 @@ pub struct GroupConfig {
 pub struct EffectiveConfig {
     pub max_file_size: u64,
     pub max_m_tokens: Option<f64>,
+    pub max_tool_rounds: Option<u32>,
     pub default_model: Option<String>,
     pub reasoning_tags: Vec<String>,
     pub models: Vec<ModelConfig>,
@@ -711,6 +716,7 @@ impl Config {
     pub fn effective_for(&self, user: &UserContext, discovered: &[String]) -> EffectiveConfig {
         let mut max_file_size = self.files.max_file_size;
         let mut max_m_tokens = self.llm.max_m_tokens;
+        let mut max_tool_rounds = self.llm.max_tool_rounds.filter(|&n| n > 0);
         let mut default_model = self.llm.default_model.clone();
         let mut auto_discover = self.llm.auto_discover_models;
         let mut reasoning_tags = self.llm.reasoning_tags.clone();
@@ -732,6 +738,9 @@ impl Config {
                 }
                 if let Some(mt) = g.max_m_tokens {
                     max_m_tokens = (mt > 0.0).then_some(mt);
+                }
+                if let Some(rounds) = g.max_tool_rounds {
+                    max_tool_rounds = (rounds > 0).then_some(rounds);
                 }
                 if let Some(dm) = &g.default_model {
                     default_model = Some(dm.clone());
@@ -807,6 +816,7 @@ impl Config {
         EffectiveConfig {
             max_file_size,
             max_m_tokens,
+            max_tool_rounds,
             default_model,
             reasoning_tags,
             models: base_models,
@@ -1012,5 +1022,63 @@ search = true
                 .as_deref(),
             Some("DEV_RULE\n\nMODEL_PROMPT\n\nCHAT_PROMPT")
         );
+    }
+
+    #[test]
+    fn max_tool_rounds_defaults_unlimited_and_supports_group_overrides() {
+        let default_cfg = Config::parse_toml("[llm]\nbase_url = \"https://llm.example/v1\"\n")
+            .expect("default config");
+        let local = UserContext::local();
+        assert_eq!(default_cfg.effective_for(&local, &[]).max_tool_rounds, None);
+
+        let zero_cfg = Config::parse_toml(
+            "[llm]\nbase_url = \"https://llm.example/v1\"\nmax_tool_rounds = 0\n",
+        )
+        .expect("zero config");
+        assert_eq!(zero_cfg.effective_for(&local, &[]).max_tool_rounds, None);
+
+        assert!(
+            Config::parse_toml(
+                "[llm]\nbase_url = \"https://llm.example/v1\"\nmax_tool_rounds = -1\n",
+            )
+            .is_err()
+        );
+
+        let raw = r#"
+[auth]
+enabled = true
+issuer_url = "https://idp.example.com"
+client_id = "sun"
+redirect_url = "https://sun.example.com/auth/callback"
+
+[llm]
+base_url = "https://llm.example/v1"
+max_tool_rounds = 5
+
+[groups.inherit]
+max_file_size = 1024
+
+[groups.limited]
+max_tool_rounds = 2
+
+[groups.unlimited]
+max_tool_rounds = 0
+"#;
+        let cfg = Config::parse_toml(raw).expect("group config");
+        let eff = |groups: &[&str]| {
+            cfg.effective_for(
+                &UserContext {
+                    user_id: "u".to_owned(),
+                    groups: groups.iter().map(|&g| g.to_owned()).collect(),
+                },
+                &[],
+            )
+            .max_tool_rounds
+        };
+        assert_eq!(eff(&[]), Some(5));
+        assert_eq!(eff(&["inherit"]), Some(5));
+        assert_eq!(eff(&["limited"]), Some(2));
+        assert_eq!(eff(&["unlimited"]), None);
+        assert_eq!(eff(&["unlimited", "limited"]), None);
     }
 }

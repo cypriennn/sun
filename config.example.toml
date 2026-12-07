@@ -45,6 +45,8 @@ reasoning_tags = ["low", "medium", "high"] # Fallback when a model has no tags o
 # Cumulative allowance per user, in millions of tokens (0.0 = unlimited).
 # Checked before each call. With a quota, missing usage blocks subsequent calls.
 max_m_tokens = 0.0
+# Maximum tool-call rounds per reply (0 = unlimited).
+max_tool_rounds = 0
 
 [[llm.models]]
 id = "example-model"
@@ -91,6 +93,7 @@ scopes = ["tools:read"] # Fallback when the MCP server does not advertise scopes
 [groups.team]
 max_file_size = 52_428_800 # 50 MiB.
 max_m_tokens = 5.0
+max_tool_rounds = 12
 default_model = "team-model"
 auto_discover_models = false
 reasoning_tags = ["medium", "high"]

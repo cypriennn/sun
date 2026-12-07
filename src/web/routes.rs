@@ -344,7 +344,6 @@ pub async fn patch_chat(
         }
     }
 
-    chat.updated_at = now_millis();
     state.storage().save_chat(&user.user_id, &chat).await?;
     Ok(Json(chat))
 }
@@ -368,7 +367,6 @@ pub async fn delete_message(
     let store = state.storage();
     let mut chat = store.get_chat(&user.user_id, &id).await?;
     chat.delete_message(&message_id)?;
-    chat.updated_at = now_millis();
     store.save_chat(&user.user_id, &chat).await?;
     Ok(Json(json!({ "estimated_tokens": chat.estimated_tokens() })))
 }
@@ -589,18 +587,19 @@ pub async fn compact_chat(
             "id": user_marker.id,
             "html": markdown::render(&user_marker.content),
             "raw": user_marker.content,
+            "created_at": user_marker.created_at,
         },
         "assistant_msg": {
             "id": assistant_summary.id,
             "html": markdown::render(&assistant_summary.content),
             "raw": assistant_summary.content,
             "model_name": assistant_summary.model_name,
+            "created_at": assistant_summary.created_at,
         }
     });
 
     chat.messages = vec![user_marker, assistant_summary];
     resp_json["estimated_tokens"] = json!(chat.estimated_tokens());
-    chat.updated_at = now_millis();
     state.storage().save_chat(&user.user_id, &chat).await?;
 
     Ok(Json(resp_json))
@@ -896,7 +895,12 @@ pub async fn stream_chat(
         let mut thought = String::new();
 
         let saved_user = (!temporary).then_some(user.user_id.as_str());
-        for _ in 0..12 {
+        let mut tool_rounds = 0_u32;
+        loop {
+            let allow_tools = effective
+                .max_tool_rounds
+                .is_none_or(|limit| tool_rounds < limit);
+            let round_tools = if allow_tools { &tools[..] } else { &[] };
             let transcript_bytes = chat.transcript_bytes();
             let prepared =
                 files::prepare_messages(state.storage(), &user.user_id, &chat.id, &chat.messages)
@@ -912,7 +916,7 @@ pub async fn stream_chat(
                         reasoning: reasoning.as_deref(),
                         system_prompt: sys_prompt.as_deref(),
                         messages: &prepared,
-                        tools: &tools,
+                        tools: round_tools,
                         timeout: None,
                     },
                 )
@@ -1004,9 +1008,10 @@ pub async fn stream_chat(
                 return;
             }
 
-            if pending_calls.is_empty() {
+            if pending_calls.is_empty() || !allow_tools {
                 break;
             }
+            tool_rounds = tool_rounds.saturating_add(1);
 
             chat.messages.push(Message {
                 reasoning_items: pending_reasoning_items,
@@ -1089,12 +1094,14 @@ pub async fn stream_chat(
         }
 
         let final_html = markdown::render(&content);
-        chat.messages.push(make_assistant_msg(
+        let assistant_msg = make_assistant_msg(
             assistant_id.clone(),
             model_name,
             content.clone(),
             thought.clone(),
-        ));
+        );
+        let assistant_created_at = assistant_msg.created_at;
+        chat.messages.push(assistant_msg);
         chat.updated_at = now_millis();
         if !temporary {
             let _ = state.storage().save_chat(&user.user_id, &chat).await;
@@ -1108,6 +1115,7 @@ pub async fn stream_chat(
                 "html": final_html,
                 "raw": content,
                 "reasoning": thought,
+                "created_at": assistant_created_at,
                 "estimated_tokens": chat.estimated_tokens(),
             }),
         )
@@ -1201,6 +1209,7 @@ async fn apply_stream_action(
                 "html": markdown::render(&msg.content),
                 "raw": msg.content,
                 "attachments": msg.attachments,
+                "created_at": msg.created_at,
             });
             chat.messages.push(msg);
             Ok(Some(ev))
@@ -1228,6 +1237,7 @@ async fn apply_stream_action(
                 "html": markdown::render(trimmed),
                 "raw": trimmed,
                 "attachments": chat.messages[idx].attachments,
+                "created_at": chat.messages[idx].created_at,
             })))
         }
         StreamAction::Retry { message_id } => {

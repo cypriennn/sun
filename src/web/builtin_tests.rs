@@ -456,3 +456,92 @@ id = "test-model"
     provider.abort();
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn max_tool_rounds_config_controls_tool_loop() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let upstream = Router::new().route(
+        "/responses",
+        post(|Json(body): Json<Value>| async move {
+            let outputs = body["input"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item["type"] == "function_call_output")
+                        .count()
+                })
+                .unwrap_or(0);
+            let has_tools = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+            let output = if has_tools && outputs < 14 {
+                json!([{
+                    "type": "function_call",
+                    "id": format!("fc_{outputs}"),
+                    "call_id": format!("call_{outputs}"),
+                    "name": "current_timestamp",
+                    "arguments": "{}"
+                }])
+            } else {
+                json!([{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": format!("done after {outputs} rounds")}]
+                }])
+            };
+            Json(json!({"output": output, "usage": {"total_tokens": 1}}))
+        }),
+    );
+    let (upstream, provider) = serve(upstream).await;
+    let client = reqwest::Client::new();
+
+    for (setting, expected_rounds) in [
+        ("", 14_usize),
+        ("max_tool_rounds = 0", 14),
+        ("max_tool_rounds = 2", 2),
+    ] {
+        let dir = PathBuf::from(format!("/tmp/opencode/sun-rounds-{}", new_id()));
+        let raw = format!(
+            r#"
+[server]
+data_dir = "{}"
+[llm]
+base_url = "{upstream}"
+{setting}
+[[llm.models]]
+id = "test-model"
+"#,
+            dir.display()
+        );
+        let state = AppState::new(
+            dir.join("config.toml"),
+            Config::parse_toml(&raw).expect("config"),
+            TEST_SECRETS,
+        )
+        .expect("state");
+        let (base, app) = serve(router(state)).await;
+        let body = client
+            .post(format!("{base}/api/stream"))
+            .json(&json!({ "action": { "type": "send", "content": "check time repeatedly" } }))
+            .send()
+            .await
+            .expect("stream")
+            .error_for_status()
+            .expect("status")
+            .text()
+            .await
+            .expect("body");
+        let response = events(&body);
+        let tool_ends = response
+            .iter()
+            .filter(|ev| ev["type"] == "tool_end")
+            .count();
+        assert_eq!(tool_ends, expected_rounds);
+        assert_eq!(
+            response.last().expect("done")["raw"],
+            format!("done after {expected_rounds} rounds")
+        );
+        app.abort();
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    provider.abort();
+}
