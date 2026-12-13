@@ -1,0 +1,13 @@
+<details class="folder" data-folder="{{ folder.name }}"{% if folder.open %} open{% endif %}>
+  <summary>
+    <span class="folder-name">{% include "icons/folder.svg" %}{{ folder.name }}</span>
+    <span class="row-btns">
+      <button type="button" class="icon-btn" data-action="new-in-folder" data-folder="{{ folder.name }}" title="New chat in folder">+</button>
+      <button type="button" class="icon-btn" data-action="rename-folder" data-folder="{{ folder.name }}" title="Rename folder">✎</button>
+      <button type="button" class="icon-btn danger" data-action="delete-folder" data-folder="{{ folder.name }}" title="Delete folder">×</button>
+    </span>
+  </summary>
+  <div>
+    {% for item in folder.chats %}{% include "partials/chat_item.html" %}{% endfor %}
+  </div>
+</details>

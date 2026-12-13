@@ -1,14 +1,13 @@
 # Copy to config.toml and replace the example URLs and model IDs.
-# Set SUN_LLM_API_KEY and, for confidential OIDC clients, SUN_OIDC_CLIENT_SECRET in .env.
-
-# Optional allowlist for built-in tools and the Fork here and Automations controls.
-# allowed_tools = ["current_timestamp", "shared", "ask_user", "search", "current_location", "fork_chat", "schedule_prompt"]
+# Secrets stay in environment variables (.env): SUN_LLM_API_KEY, SUN_OIDC_CLIENT_SECRET,
+# and any custom llm.api_key_env or oauth.client_secret_env names you configure below.
 
 # Read at startup. Compose overrides bind via SUN_BIND and mounts /app/data.
 [server]
 bind = "0.0.0.0:3030"
 data_dir = "data"
 
+# Hot-reloaded app-wide appearance.
 [branding]
 name = "sun"
 logo = "🌞" # Text or image URL; omit for the built-in logo.
@@ -19,6 +18,7 @@ font_family = "Palatino, 'Palatino Linotype', 'Book Antiqua', Georgia, serif"
 welcome_message = "Embrace the sun"
 show_version = false
 
+# Hot-reloaded OIDC sign-in.
 [auth]
 enabled = false # Enable OIDC before exposing sun outside a trusted local environment.
 # HTTPS required except on loopback. Register the exact /auth/callback URL with your provider.
@@ -27,7 +27,9 @@ client_id = "sun"
 redirect_url = "https://sun.example.com/auth/callback"
 scopes = ["openid", "profile", "email"]
 groups_claim = "groups" # Claim name or JSON Pointer, e.g. "/realm_access/roles".
-session_ttl_seconds = 28_800 # Memory-only session, capped by the ID token's expiry.
+session_ttl_seconds = 28_800 # Memory-only session lifetime.
+
+# --- Global base settings (all sections optional; inherited and overwritten by [profiles.*]) ---
 
 [files]
 max_file_size = 26_214_400 # Bytes per file (25 MiB).
@@ -39,6 +41,7 @@ system_prompt = "You are a concise, accurate assistant."
 
 [llm]
 base_url = "https://llm.example.com/v1" # OpenAI-compatible API base URL.
+api_key_env = "SUN_LLM_API_KEY" # Env var name (set "" to send no API key).
 auto_discover_models = false # Enable to add models discovered from the provider.
 default_model = "example-model"
 reasoning_tags = ["low", "medium", "high"] # Fallback when a model has no tags of its own.
@@ -47,6 +50,9 @@ reasoning_tags = ["low", "medium", "high"] # Fallback when a model has no tags o
 max_m_tokens = 0.0
 # Maximum tool-call rounds per reply (0 = unlimited).
 max_tool_rounds = 0
+# Optional model filters (applied after auto-discovery):
+# allowed_models = ["example-model"]
+# disabled_models = []
 
 [[llm.models]]
 id = "example-model"
@@ -63,71 +69,92 @@ price = "$$"
 [llm.models.tags.extra]
 vision = "yes" # Custom display badges; values must be strings.
 
-# Initial tool states. Users can override these in the Runtime panel.
+# Built-in tool policy and initial runtime defaults (users can toggle allowed tools in Runtime).
 [tools]
+# allowed = ["current_timestamp", "shared", "ask_user", "search", "current_location", "fork_chat", "schedule_prompt"]
+# disabled = []
 current_timestamp = true # Includes the browser's time zone when available.
 shared = true
 ask_user = true
 search = false # Default for chats outside folders. Each folder has its own scope, initially off.
 current_location = false # Request consent to share approximate browser coordinates.
 
-# Streamable HTTP only. Users enter a bearer key or connect with OAuth in the chat UI.
-[[mcp]]
-name = "example-tools"
+# Streamable HTTP MCP servers, keyed by name. Users enter a bearer key or connect OAuth in Runtime.
+[mcp]
+# allowed = ["web-search", "infra"]
+# disabled = []
+
+[mcp.servers.web-search]
+url = "https://search.example.com/mcp"
+enabled_by_default = true
+
+[mcp.servers.infra]
 url = "https://mcp.example.com/mcp"
 enabled_by_default = false
+# Optional per-server tool filtering:
+# read_only = false # Require MCP tool readOnlyHint = true.
+# allowed_tools = ["get_*", "list_*"]
+# denied_tools = ["delete_*"]
 
-# Optional: requires [auth] enabled. A saved bearer key is used until OAuth is connected.
-# Pre-register the exact redirect URI on Sun's
-# OIDC origin, e.g. https://sun.example.com/auth/mcp/example-tools/callback.
-[mcp.oauth]
-issuer_url = "https://oauth.example.com"
-client_id = "sun-mcp" # Omit for SilverBullet to publish an HTTPS client metadata document.
+# Optional OAuth (requires [auth] enabled). A saved bearer key is used until OAuth is connected.
+# Pre-register the exact redirect URI on Sun's OIDC origin,
+# e.g. https://sun.example.com/auth/mcp/infra/callback.
+# [mcp.servers.infra.oauth]
+# issuer_url = "https://oauth.example.com"
+# client_id = "sun-mcp" # Omit on HTTPS Sun origins to publish a client metadata document.
 # allow_private_addresses = false # Enable only for trusted servers with private DNS.
-client_secret_env = "SUN_EXAMPLE_TOOLS_CLIENT_SECRET" # Only for confidential clients.
-scopes = ["tools:read"] # Fallback when the MCP server does not advertise scopes.
+# client_secret_env = "SUN_INFRA_CLIENT_SECRET" # Only for confidential clients.
+# scopes = ["tools:read"] # Fallback when the MCP server does not advertise scopes.
 
-# OIDC only. Matching groups override globals in alphabetical order; later values win.
-# Omit fields to inherit. Model and MCP lists replace earlier lists; allowlists filter
-# the final lists (including discovered models). An empty allowlist allows nothing.
-[groups.team]
-max_file_size = 52_428_800 # 50 MiB.
-max_m_tokens = 5.0
-max_tool_rounds = 12
-default_model = "team-model"
-auto_discover_models = false
-reasoning_tags = ["medium", "high"]
-allowed_models = ["team-model"]
-allowed_mcp = ["team-tools"]
-# allowed_tools = ["current_timestamp", "shared", "ask_user"]
+# --- Profiles (optional) ---
+# Omit [profiles.*] completely to run a single global setup with no profile switcher.
+# When any [profiles.*] exist, global sections above act as the inherited base, and each profile
+# overwrites only what it specifies.
+# - Omit `groups` to make a profile available to everyone (works with or without OIDC).
+# - Set `groups = ["..."]` to restrict a profile to OIDC users in any listed group.
+# - Users with access to 2+ profiles can switch in the WebUI; users matching 0 profiles get 403.
 
-[groups.team.prompts]
-developer_preprompt = "State assumptions before making recommendations."
-system_prompt = "Help the team troubleshoot and document its work."
+# [profiles.default]
+# name = "Standard"
+# default = true
 
-[groups.team.tools]
-current_timestamp = true
-shared = true
-ask_user = true
-search = false
-current_location = false
+# Example: private ZDR profile available to everyone (with or without OIDC).
+# [profiles.private]
+# name = "Private (ZDR)"
+# temporary_only = true # Optional: prevent saving chats to disk in this profile.
+# [profiles.private.llm]
+# api_key_env = "SUN_ZDR_API_KEY"
+# [profiles.private.tools]
+# disabled = ["current_location", "search"]
+# [profiles.private.mcp]
+# disabled = ["web-search"]
 
-[[groups.team.models]]
-id = "team-model"
-name = "Team Model"
-system_prompt = "Give concise troubleshooting steps."
-reasoning_tags = ["medium", "high"]
-default_reasoning = "high"
-
-[groups.team.models.tags]
-smartness = "high"
-pace = "moderate"
-price = "$$$"
-
-[groups.team.models.tags.extra]
-vision = "yes"
-
-[[groups.team.mcp]]
-name = "team-tools"
-url = "https://mcp.example.com/team/mcp"
-enabled_by_default = false
+# Example: OIDC department / read-only vs write MCP profiles.
+# [profiles.it-readonly]
+# name = "IT (Read-only)"
+# groups = ["it", "sre"]
+# [profiles.it-readonly.mcp]
+# allowed = ["infra"]
+# [profiles.it-readonly.mcp.servers.infra]
+# read_only = true
+# allowed_tools = ["get_*", "list_*"]
+#
+# [profiles.it-write]
+# name = "IT (Write)"
+# groups = ["sre"]
+# [profiles.it-write.mcp]
+# allowed = ["infra"]
+# [profiles.it-write.mcp.servers.infra.oauth]
+# scopes = ["tools:read", "tools:write"]
+#
+# [profiles.finance]
+# name = "Finance"
+# groups = ["finance"]
+# [profiles.finance.files]
+# max_file_size = 52_428_800
+# [profiles.finance.llm]
+# max_m_tokens = 5.0
+# max_tool_rounds = 12
+# allowed_models = ["example-model"]
+# [profiles.finance.mcp]
+# allowed = []

@@ -14,7 +14,7 @@ dotenvy = { version = "0.15", default-features = false }
 flowmaid = { version = "0.40", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = { version = "1", default-features = false, features = ["std"] }
-maud = { version = "0.27", default-features = false, features = ["axum"] }
+askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 openidconnect = { version = "4.1", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 pulldown-latex = { version = "0.8", default-features = false }

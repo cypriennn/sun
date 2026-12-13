@@ -1,0 +1,140 @@
+<aside id="runtime-panel" class="runtime-panel" aria-labelledby="runtime-heading" tabindex="-1">
+  <header>
+    <h2 id="runtime-heading">Runtime</h2>
+    <button type="button" id="runtime-close" class="drawer-btn" aria-label="Close runtime panel">×</button>
+  </header>
+  <div id="runtime-error" class="error-banner" role="alert" hidden></div>
+
+  {% if profiles.len() > 1 %}
+  <div class="runtime-group">
+    <label for="profile-select">Profile</label>
+    <select id="profile-select">
+      {% for profile in profiles %}
+      <option value="{{ profile.id }}"{% if profile.selected %} selected{% endif %}>{{ profile.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  {% endif %}
+
+  {% if !models.is_empty() %}
+  <div class="runtime-group">
+    <label for="model-select">Model</label>
+    <select id="model-select">
+      {% for model in models %}
+      <option value="{{ model.id }}"{% if model.selected %} selected{% endif %} data-reasoning="{{ model.reasoning_json }}" data-default-reasoning="{{ model.default_reasoning }}" data-tags="{{ model.tags_json }}">{{ model.display_name }}</option>
+      {% endfor %}
+    </select>
+    <span id="model-tags" class="model-tags"></span>
+  </div>
+  <div id="reasoning-group" class="runtime-group" hidden>
+    <label for="reasoning-select">Reasoning</label><select id="reasoning-select" data-initial="{{ active_reasoning }}"></select>
+  </div>
+  {% endif %}
+
+  {% if !folder_options.is_empty() %}
+  <div class="runtime-group">
+    <label for="chat-folder">Folder</label>
+    <select id="chat-folder">
+      <option value=""{% if current_folder.is_empty() %} selected{% endif %}>No folder</option>
+      {% for folder in folder_options %}
+      <option value="{{ folder.name }}"{% if folder.selected %} selected{% endif %} data-search-scope="{{ folder.search_scope }}">{{ folder.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  {% endif %}
+
+  <details{% if !chat_sys_prompt.is_empty() %} open{% endif %}>
+    <summary>System prompt</summary>
+    <div class="runtime-group">
+      <textarea id="system-prompt" autocomplete="off" aria-label="Custom system prompt" placeholder="Optional custom system prompt for this chat...">{{ chat_sys_prompt }}</textarea>
+      <button type="button" id="save-sys"{% if !has_chat %} hidden{% endif %}>Save</button>
+    </div>
+  </details>
+
+  <details id="shared-bar"{% if !shared_files.is_empty() %} open{% endif %}>
+    <summary>Shared files (<span id="shared-count">{{ shared_files.len() }}</span>)</summary>
+    <div class="runtime-group">
+      <div id="shared-list" class="shared-list">{% for sf in shared_files %}{% include "partials/shared_file.html" %}{% endfor %}</div>
+      <input type="file" id="shared-file-input" multiple hidden>
+      <button type="button" id="shared-upload-btn">+ Upload to shared</button>
+    </div>
+  </details>
+
+  <details open>
+    <summary>Built-in tools</summary>
+    <div class="runtime-group">
+      {% for tool in builtin_tools %}
+      {% if tool.is_search %}
+      <label id="root-search-label" class="tool-label"{% if !current_folder.is_empty() %} hidden{% endif %}>
+        <input type="checkbox" class="tool-toggle" data-tool="search"{% if tool.enabled %} checked{% endif %}>Search other chats
+      </label>
+      <div id="folder-search"{% if current_folder.is_empty() %} hidden{% endif %}>
+        <label for="folder-search-scope">Project search</label>
+        <select id="folder-search-scope">
+          <option value="off"{% if current_folder_scope == "off" %} selected{% endif %}>Off</option>
+          <option value="folder"{% if current_folder_scope == "folder" %} selected{% endif %}>This folder</option>
+          <option value="all"{% if current_folder_scope == "all" %} selected{% endif %}>All chats</option>
+        </select>
+      </div>
+      {% else %}
+      <label class="tool-label">
+        <input type="checkbox" class="tool-toggle" data-tool="{{ tool.name }}"{% if tool.enabled %} checked{% endif %}>{{ tool.label }}
+      </label>
+      {% endif %}
+      {% endfor %}
+      <button type="button" id="compact-btn"{% if !has_chat %} disabled{% endif %}>Compact memory</button>
+    </div>
+  </details>
+
+  <details id="schedules">
+    <summary>Automations</summary>
+    {% if can_schedule %}
+    <p>Runs without tools. Repeats use a fixed interval; missed runs are combined. Results appear as new chats.{% if auth_enabled %} Requires an active sign-in.{% endif %}</p>
+    <form id="schedule-form" class="runtime-group">
+      <textarea name="prompt" placeholder="Prompt to run" aria-label="Scheduled prompt" required maxlength="8192"></textarea>
+      <label for="schedule-at">First run (local time)</label>
+      <input id="schedule-at" name="run_at" type="datetime-local" required>
+      <label for="schedule-interval">Repeat every (minutes, blank for once)</label>
+      <input id="schedule-interval" name="every_minutes" type="number" min="1" max="4294967295">
+      <button type="submit">Schedule</button>
+    </form>
+    {% endif %}
+    <div id="schedule-list" class="runtime-group"></div>
+  </details>
+
+  {% if !mcp_views.is_empty() %}
+  <details>
+    <summary>MCP (<span id="mcp-active-count">{{ active_mcp_count }}</span>/{{ mcp_views.len() }})</summary>
+    <div class="runtime-group">
+      {% for m in mcp_views %}
+      <div class="mcp-row">
+        <label class="tool-label">
+          <input type="checkbox" class="mcp-toggle" data-mcp="{{ m.name }}"{% if m.enabled %} checked{% endif %}>{{ m.name }}
+        </label>
+        <div>
+          <input type="password" class="mcp-key" data-mcp="{{ m.name }}" aria-label="Bearer auth key for {{ m.name }}" placeholder="{% if m.has_key %}Key set (type to update){% else %}Bearer auth key{% endif %}" autocomplete="off">
+          <button type="button" class="mcp-save-btn" data-action="save-mcp-key">Save</button>
+          <button type="button" class="icon-btn danger mcp-clear-key" data-action="clear-mcp-key" data-mcp="{{ m.name }}"{% if !m.has_key %} hidden{% endif %} aria-label="Clear auth key">×</button>
+        </div>
+        {% if let Some(connected) = m.oauth_connected %}
+        <div>
+          <button type="button" data-action="connect-mcp-oauth" data-mcp="{{ m.name }}">{% if connected %}Reconnect OAuth{% else %}Connect with OAuth{% endif %}</button>
+          {% if connected %}<button type="button" data-action="disconnect-mcp-oauth" data-mcp="{{ m.name }}">Disconnect</button>{% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </details>
+  {% endif %}
+
+  {% if !builtin_tools.is_empty() || !mcp_views.is_empty() %}
+  <p>Project search is saved per folder. Other tool choices apply across chats.</p>
+  {% endif %}
+
+  {% if auth_enabled %}
+  <div class="runtime-logout">
+    <button type="button" data-action="logout">Sign out</button>
+  </div>
+  {% endif %}
+</aside>

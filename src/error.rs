@@ -11,6 +11,7 @@ use std::fmt;
 pub enum AppError {
     BadRequest(String),
     Unauthorized(String),
+    Forbidden(String),
     NotFound(String),
     PayloadTooLarge(String),
     TooManyRequests(String),
@@ -23,6 +24,7 @@ impl fmt::Display for AppError {
         match self {
             Self::BadRequest(msg)
             | Self::Unauthorized(msg)
+            | Self::Forbidden(msg)
             | Self::NotFound(msg)
             | Self::PayloadTooLarge(msg)
             | Self::TooManyRequests(msg)
@@ -71,6 +73,7 @@ impl IntoResponse for AppError {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,

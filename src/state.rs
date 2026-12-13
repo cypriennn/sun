@@ -1,7 +1,7 @@
 use crate::{
     auth::AuthManager,
-    config::{Config, EffectiveConfig, ModelConfig, Secrets},
-    domain::{UserContext, UserState},
+    config::{Config, EffectiveConfig, LlmEndpoint, ModelConfig, Secrets},
+    domain::{ProfileRuntime, UserContext},
     error::AppError,
     llm::{ChatCompletionRequest, LlmClient, LlmEvent},
     mcp::McpHub,
@@ -33,7 +33,7 @@ struct AppStateInner {
     scheduler: Scheduler,
     auth: AuthManager,
     generations: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    discovered_models: RwLock<Vec<String>>,
+    discovered_models: RwLock<HashMap<LlmEndpoint, Vec<String>>>,
 }
 
 impl AppState {
@@ -52,7 +52,7 @@ impl AppState {
             scheduler,
             auth: AuthManager::new()?,
             generations: Mutex::new(HashMap::new()),
-            discovered_models: RwLock::new(Vec::new()),
+            discovered_models: RwLock::new(HashMap::new()),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -69,6 +69,12 @@ impl AppState {
 
     pub fn secrets(&self) -> &Secrets {
         &self.inner.secrets
+    }
+
+    pub fn llm_api_key(&self, effective: &EffectiveConfig) -> Option<String> {
+        self.inner
+            .secrets
+            .resolve_llm_api_key(effective.llm_api_key_env.as_deref())
     }
 
     pub fn storage(&self) -> &Storage {
@@ -109,7 +115,13 @@ impl AppState {
         })
     }
 
-    pub fn effective_for(&self, user: &UserContext) -> EffectiveConfig {
+    pub fn effective_for(
+        &self,
+        user: &UserContext,
+        requested: Option<&str>,
+        fallback: Option<&str>,
+        strict: bool,
+    ) -> Result<EffectiveConfig, AppError> {
         let cfg = self.config();
         let discovered = self
             .inner
@@ -117,7 +129,7 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        cfg.effective_for(user, &discovered)
+        cfg.effective_for(user, requested, fallback, strict, &discovered)
     }
 
     pub async fn stream_completion(
@@ -159,7 +171,7 @@ impl AppState {
         cfg: &EffectiveConfig,
         requested_model: Option<&str>,
         requested_reasoning: Option<&str>,
-        user_state: &UserState,
+        runtime: &ProfileRuntime,
         strict: bool,
     ) -> Result<(Option<ModelConfig>, Option<String>), AppError> {
         let models = &cfg.models;
@@ -177,13 +189,14 @@ impl AppState {
                 Some(m) => m.clone(),
                 None if strict => {
                     return Err(AppError::BadRequest(format!(
-                        "model '{req_id}' is not allowed by config.toml"
+                        "model '{req_id}' is not allowed by profile '{}'",
+                        cfg.profile_id
                     )));
                 }
-                None => self.default_model(cfg, models, user_state),
+                None => self.default_model(cfg, models, runtime),
             }
         } else {
-            self.default_model(cfg, models, user_state)
+            self.default_model(cfg, models, runtime)
         };
 
         let allowed_tags = chosen.effective_reasoning_tags(&cfg.reasoning_tags);
@@ -206,7 +219,7 @@ impl AppState {
                     .filter(|d| allowed_tags.contains(d))
             }
         } else {
-            user_state
+            runtime
                 .last_reasoning
                 .as_ref()
                 .filter(|r| allowed_tags.contains(r))
@@ -226,9 +239,9 @@ impl AppState {
         &self,
         cfg: &EffectiveConfig,
         models: &[ModelConfig],
-        user_state: &UserState,
+        runtime: &ProfileRuntime,
     ) -> ModelConfig {
-        user_state
+        runtime
             .last_model
             .as_deref()
             .and_then(|id| models.iter().find(|m| m.id == id))
@@ -243,21 +256,43 @@ impl AppState {
     }
 
     pub async fn refresh_discovered_models(&self) {
-        let cfg = self.config();
-        if !cfg.any_auto_discover() {
+        let endpoints = self.config().auto_discover_endpoints();
+        if endpoints.is_empty() {
             if let Ok(mut guard) = self.inner.discovered_models.write() {
                 guard.clear();
             }
             return;
         }
-        if let Ok(ids) = self
+        let prev = self
             .inner
-            .llm
-            .discover_models(&cfg.llm.base_url, self.inner.secrets.llm_api_key.as_deref())
-            .await
-            && let Ok(mut guard) = self.inner.discovered_models.write()
-        {
-            *guard = ids;
+            .discovered_models
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut next = HashMap::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let api_key = self
+                .inner
+                .secrets
+                .resolve_llm_api_key(ep.api_key_env.as_deref());
+            match self
+                .inner
+                .llm
+                .discover_models(&ep.base_url, api_key.as_deref())
+                .await
+            {
+                Ok(ids) => {
+                    next.insert(ep, ids);
+                }
+                Err(_) => {
+                    if let Some(existing) = prev.get(&ep) {
+                        next.insert(ep, existing.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.inner.discovered_models.write() {
+            *guard = next;
         }
     }
 
@@ -276,10 +311,10 @@ impl AppState {
                 match Config::load(&state.inner.config_path).await {
                     Ok(new_cfg) => {
                         let prev = state.config();
-                        let need_discover = new_cfg.any_auto_discover()
-                            && (!prev.any_auto_discover()
-                                || prev.llm.base_url != new_cfg.llm.base_url);
-                        let clear_discover = !new_cfg.any_auto_discover();
+                        let prev_eps = prev.auto_discover_endpoints();
+                        let next_eps = new_cfg.auto_discover_endpoints();
+                        let need_discover = !next_eps.is_empty() && next_eps != prev_eps;
+                        let clear_discover = next_eps.is_empty();
                         let auth_changed = new_cfg.auth != prev.auth;
                         if auth_changed {
                             state.inner.auth.invalidate().await;

@@ -17,23 +17,35 @@ impl UserContext {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct UserMcpState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_key: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct UserState {
+pub struct ProfileRuntime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mcp: BTreeMap<String, UserMcpState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_enabled: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UserRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileRuntime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_auth_keys: BTreeMap<String, String>,
+}
+
+impl UserRuntime {
+    pub fn profile(&self, profile_id: &str) -> ProfileRuntime {
+        self.profiles.get(profile_id).cloned().unwrap_or_default()
+    }
+
+    pub fn mcp_auth_key(&self, server_name: &str) -> Option<&str> {
+        self.mcp_auth_keys.get(server_name).map(String::as_str)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -187,30 +199,30 @@ pub struct Chat {
     pub id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled_mcp: Option<Vec<String>>,
     pub created_at: u64,
     pub updated_at: u64,
     pub messages: Vec<Message>,
 }
 
 impl Chat {
-    pub fn new(model: String, reasoning: Option<String>) -> Self {
+    pub fn new(profile: Option<String>, model: String, reasoning: Option<String>) -> Self {
         let now = crate::storage::now_millis();
         Self {
             id: crate::storage::new_id(),
             title: "New chat".to_owned(),
+            profile,
             folder: None,
             system_prompt: None,
             model,
             reasoning,
-            enabled_mcp: None,
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
@@ -258,6 +270,8 @@ impl Chat {
 pub struct ChatSummary {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     pub updated_at: u64,

@@ -79,22 +79,29 @@ impl McpHub {
     pub async fn finish_oauth(
         &self,
         user_id: &str,
-        server: &McpServerConfig,
+        allowed_servers: &[McpServerConfig],
         browser: [u8; 32],
         callback: Callback,
     ) -> Result<String, AppError> {
-        let key = SessionKey::new(user_id, server, None);
         let invalid = || AppError::Unauthorized("MCP OAuth state is invalid or expired".to_owned());
-        let (session, return_to) = {
+        let (key, session, return_to) = {
             let mut connections = self.connections.lock().await;
-            let pending = connections
-                .pending
-                .get_mut(&key)
-                .filter(|p| {
-                    p.browser == browser && p.state == callback.state && p.expires > Instant::now()
+            let now = Instant::now();
+            let matched_key = allowed_servers
+                .iter()
+                .map(|srv| SessionKey::new(user_id, srv, None))
+                .find(|candidate| {
+                    connections.pending.get(candidate).is_some_and(|p| {
+                        p.browser == browser && p.state == callback.state && p.expires > now
+                    })
                 })
                 .ok_or_else(invalid)?;
+            let pending = connections
+                .pending
+                .get_mut(&matched_key)
+                .ok_or_else(invalid)?;
             (
+                matched_key,
                 pending.session.take().ok_or_else(invalid)?,
                 pending.return_to.clone(),
             )

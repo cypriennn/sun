@@ -1,9 +1,36 @@
+use askama::Template;
 use flowmaid::{SvgOptions, style::Theme};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd, html};
 use pulldown_latex::{
     Parser as LatexParser, RenderConfig, Storage as LatexStorage, config::DisplayMode, push_mathml,
 };
 use std::borrow::Cow;
+
+#[derive(Template)]
+#[template(path = "markdown/code_block.html")]
+struct CodeBlockTemplate<'a> {
+    lang: &'a str,
+    code: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "markdown/mermaid_block.html")]
+struct MermaidBlockTemplate<'a> {
+    code: &'a str,
+    svg: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "markdown/math_display.html")]
+struct MathDisplayTemplate<'a> {
+    mathml: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "markdown/latex_fallback.html")]
+struct LatexFallbackTemplate<'a> {
+    tex: &'a str,
+}
 
 pub fn render(markdown: &str) -> String {
     if markdown.is_empty() {
@@ -54,10 +81,10 @@ pub fn render(markdown: &str) -> String {
                 transformed.push(Event::InlineHtml(CowStr::Boxed(rendered.into_boxed_str())));
             }
             Event::DisplayMath(tex) => {
-                let rendered = format!(
-                    "<span class=\"math-display\">{}</span>",
-                    render_latex(&tex, true)
-                );
+                let mathml = render_latex(&tex, true);
+                let rendered = MathDisplayTemplate { mathml: &mathml }
+                    .render()
+                    .unwrap_or(mathml);
                 transformed.push(Event::InlineHtml(CowStr::Boxed(rendered.into_boxed_str())));
             }
             other => transformed.push(other),
@@ -81,28 +108,19 @@ fn render_code_block(lang: &str, code: &str) -> String {
         opts.theme = Some(Theme::Dark);
         opts.transparent = true;
         opts.responsive = true;
-        if let Ok(svg) = flowmaid::render_svg_advanced(code, &opts) {
-            let mut out = String::with_capacity(svg.len() + code.len() + 192);
-            out.push_str("<div class=\"code-block mermaid-block\"><div class=\"code-head\"><span class=\"code-lang\">mermaid</span><button type=\"button\" class=\"copy-code\">Copy</button></div><pre class=\"mermaid-src\" hidden><code>");
-            push_escaped(&mut out, code);
-            out.push_str("</code></pre><div class=\"mermaid-svg\">");
-            out.push_str(&svg);
-            out.push_str("</div></div>");
-            return out;
+        if let Ok(svg) = flowmaid::render_svg_advanced(code, &opts)
+            && let Ok(rendered) = (MermaidBlockTemplate { code, svg: &svg }).render()
+        {
+            return rendered;
         }
     }
 
-    let mut out = String::with_capacity(code.len() + 160);
-    out.push_str("<div class=\"code-block\"><div class=\"code-head\"><span class=\"code-lang\">");
-    if !trimmed_lang.is_empty() {
-        push_escaped(&mut out, trimmed_lang);
+    CodeBlockTemplate {
+        lang: trimmed_lang,
+        code,
     }
-    out.push_str(
-        "</span><button type=\"button\" class=\"copy-code\">Copy</button></div><pre><code>",
-    );
-    push_escaped(&mut out, code);
-    out.push_str("</code></pre></div>");
-    out
+    .render()
+    .unwrap_or_default()
 }
 
 fn render_latex(tex: &str, display: bool) -> String {
@@ -120,23 +138,7 @@ fn render_latex(tex: &str, display: bool) -> String {
     if push_mathml(&mut mathml, parser, cfg).is_ok() && !mathml.is_empty() {
         mathml
     } else {
-        let mut fallback = String::from("<code>");
-        push_escaped(&mut fallback, tex);
-        fallback.push_str("</code>");
-        fallback
-    }
-}
-
-pub fn push_escaped(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
+        LatexFallbackTemplate { tex }.render().unwrap_or_default()
     }
 }
 

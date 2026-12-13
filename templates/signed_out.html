@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en" style="--accent: {{ accent }}; --bg: {{ background }}; --panel: {{ panel }}; --font: {{ font }};">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="{{ background }}">
+  <title>Signed out · {{ brand_name }}</title>
+  <link rel="icon" href="{{ brand_icon }}">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="signed-out">
+  <main>
+    <p>Signed out of {{ brand_name }}.</p>
+    <a href="/auth/login" class="btn-primary">Sign in</a>
+  </main>
+</body>
+</html>

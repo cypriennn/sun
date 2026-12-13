@@ -38,6 +38,8 @@ impl ScheduleInput {
 pub struct Job {
     pub id: String,
     owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub prompt: String,
     pub next_run: Option<DateTime<Utc>>,
     pub every_minutes: Option<u32>,
@@ -100,6 +102,7 @@ impl Scheduler {
     pub async fn add(
         &self,
         owner: &str,
+        profile: &str,
         model: &str,
         reasoning: Option<String>,
         input: ScheduleInput,
@@ -114,6 +117,7 @@ impl Scheduler {
             let job = Job {
                 id: new_id(),
                 owner: owner.to_owned(),
+                profile: Some(profile.to_owned()),
                 prompt: input.prompt,
                 next_run: Some(input.run_at),
                 every_minutes: input.every_minutes,
@@ -204,11 +208,20 @@ impl Scheduler {
             let Ok(guard) = state.generation_guard(&job.owner).await else {
                 continue;
             };
-            let effective = state.effective_for(&user);
-            if !effective
-                .allowed_tools
-                .contains(&BuiltinTool::SchedulePrompt)
-            {
+            let runtime = state
+                .storage()
+                .get_user_runtime(&user.user_id)
+                .await
+                .unwrap_or_default();
+            let Ok(effective) = state.effective_for(
+                &user,
+                job.profile.as_deref(),
+                runtime.active_profile.as_deref(),
+                job.profile.is_some(),
+            ) else {
+                continue;
+            };
+            if effective.temporary_only || !effective.allows_tool(BuiltinTool::SchedulePrompt) {
                 continue;
             }
             let claimed = self
@@ -269,26 +282,37 @@ fn next_run(
 }
 
 async fn run_prompt(state: &AppState, user: &UserContext, job: &Job) -> Result<(), AppError> {
-    let cfg = state.config();
-    let effective = state.effective_for(user);
-    let prefs = state.storage().get_user_state(&user.user_id).await?;
+    let runtime = state.storage().get_user_runtime(&user.user_id).await?;
+    let effective = state.effective_for(
+        user,
+        job.profile.as_deref(),
+        runtime.active_profile.as_deref(),
+        job.profile.is_some(),
+    )?;
+    if effective.temporary_only || !effective.allows_tool(BuiltinTool::SchedulePrompt) {
+        return Err(AppError::Forbidden(
+            "automations are not allowed for this profile".to_owned(),
+        ));
+    }
+    let profile_runtime = runtime.profile(&effective.profile_id);
     let (model, reasoning) = state.resolve_selection(
         &effective,
         Some(&job.model),
         Some(job.reasoning.as_deref().unwrap_or("")),
-        &prefs,
+        &profile_runtime,
         true,
     )?;
     let model =
         model.ok_or_else(|| AppError::BadRequest("scheduled model not available".to_owned()))?;
     let system = effective.resolve_system_prompt(&model.id, None);
+    let api_key = state.llm_api_key(&effective);
     let mut rx = state
         .stream_completion(
             user,
             &effective,
             ChatCompletionRequest {
-                base_url: &cfg.llm.base_url,
-                api_key: state.secrets().llm_api_key.as_deref(),
+                base_url: &effective.llm_base_url,
+                api_key: api_key.as_deref(),
                 model: &model.id,
                 reasoning: reasoning.as_deref(),
                 system_prompt: system.as_deref(),
@@ -321,7 +345,7 @@ async fn run_prompt(state: &AppState, user: &UserContext, job: &Job) -> Result<(
             "scheduled response was empty".to_owned(),
         ));
     }
-    let mut chat = Chat::new(model.id.clone(), reasoning);
+    let mut chat = Chat::new(Some(effective.profile_id), model.id.clone(), reasoning);
     let title: String = job
         .prompt
         .lines()
@@ -331,7 +355,6 @@ async fn run_prompt(state: &AppState, user: &UserContext, job: &Job) -> Result<(
         .take(64)
         .collect();
     chat.title = format!("Scheduled: {title}");
-    chat.enabled_mcp = Some(Vec::new());
     chat.messages
         .push(Message::text(Role::User, job.prompt.clone()));
     chat.messages.push(Message {

@@ -1,0 +1,5 @@
+{% if att.is_image -%}
+<a href="{{ att.href }}" target="_blank" rel="noopener"><img class="att-img" src="{{ att.href }}" alt="{{ att.name }}"></a>
+{%- else -%}
+<a class="att-chip" href="{{ att.href }}" download="{{ att.name }}">{{ att.name }}</a>
+{%- endif %}
