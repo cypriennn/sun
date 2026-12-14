@@ -1,4 +1,5 @@
-use crate::{config::BrandingConfig, markdown::push_escaped, state::AppState};
+use crate::{config::BrandingConfig, state::AppState};
+use askama::Template;
 use axum::{
     extract::State,
     http::{HeaderValue, header},
@@ -7,6 +8,34 @@ use axum::{
 use serde_json::json;
 
 const ICON_PATH: &str = "/icon.svg";
+
+const STYLE_CSS: &str = include_str!("../../static/style.css");
+
+const APP_JS: &str = concat!(
+    "(() => {\n",
+    include_str!("../../static/js/core.js"),
+    "\n",
+    include_str!("../../static/js/messages.js"),
+    "\n",
+    include_str!("../../static/js/sidebar.js"),
+    "\n",
+    include_str!("../../static/js/runtime.js"),
+    "\n",
+    include_str!("../../static/js/files.js"),
+    "\n",
+    include_str!("../../static/js/stream.js"),
+    "\n",
+    include_str!("../../static/js/actions.js"),
+    "\n})();\n",
+);
+
+#[derive(Template)]
+#[template(path = "icons/app_icon.svg", escape = "html")]
+struct AppIconTemplate<'a> {
+    panel: &'a str,
+    accent: &'a str,
+    text_logo: Option<(&'a str, usize)>,
+}
 
 fn configured_logo(branding: &BrandingConfig) -> Option<&str> {
     branding
@@ -27,26 +56,16 @@ pub fn brand_icon_url(branding: &BrandingConfig) -> &str {
 }
 
 fn generated_icon_svg(branding: &BrandingConfig) -> String {
-    let panel = branding.safe_panel();
-    let mark = match configured_logo(branding).filter(|logo| !is_image_url(logo)) {
-        Some(logo) => {
-            let size = (64 / logo.chars().count()).clamp(1, 42);
-            let mut text = String::new();
-            push_escaped(&mut text, logo);
-            format!(
-                r##"<text x="32" y="32" text-anchor="middle" dominant-baseline="central" font-family="system-ui, Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, sans-serif" font-size="{size}" font-weight="600" fill="#e6e9ef">{text}</text>"##
-            )
-        }
-        None => {
-            let accent = branding.safe_accent();
-            format!(
-                r#"<g stroke="{accent}" stroke-width="3.5" stroke-linecap="round"><circle cx="32" cy="32" r="11"/><path d="M32 11v5M32 48v5M11 32h5M48 32h5M17 17l3.5 3.5M43.5 43.5L47 47M17 47l3.5-3.5M43.5 20.5L47 17"/></g>"#
-            )
-        }
-    };
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><rect width="64" height="64" rx="14" fill="{panel}"/>{mark}</svg>"#
-    )
+    let text_logo = configured_logo(branding)
+        .filter(|logo| !is_image_url(logo))
+        .map(|logo| (logo, (64 / logo.chars().count()).clamp(1, 42)));
+    AppIconTemplate {
+        panel: branding.safe_panel(),
+        accent: branding.safe_accent(),
+        text_logo,
+    }
+    .render()
+    .unwrap_or_default()
 }
 
 fn typed(mime: &'static str, body: impl IntoResponse) -> Response {
@@ -58,14 +77,11 @@ fn typed(mime: &'static str, body: impl IntoResponse) -> Response {
 }
 
 pub async fn style_css() -> Response {
-    typed("text/css; charset=utf-8", include_str!("static/style.css"))
+    typed("text/css; charset=utf-8", STYLE_CSS)
 }
 
 pub async fn app_js() -> Response {
-    typed(
-        "application/javascript; charset=utf-8",
-        include_str!("static/app.js"),
-    )
+    typed("application/javascript; charset=utf-8", APP_JS)
 }
 
 pub async fn icon_svg(State(state): State<AppState>) -> Response {
@@ -109,6 +125,7 @@ mod tests {
         }
         branding.logo = Some("A<&B".to_owned());
         assert_eq!(brand_icon_url(&branding), ICON_PATH);
-        assert!(generated_icon_svg(&branding).contains(">A&lt;&amp;B</text>"));
+        let svg = generated_icon_svg(&branding);
+        assert!(svg.contains(">A&#60;&#38;B</text>") && !svg.contains("A<&B"));
     }
 }

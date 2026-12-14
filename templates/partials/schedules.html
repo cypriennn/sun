@@ -1,0 +1,10 @@
+{% if jobs.is_empty() -%}
+<p>No scheduled prompts.</p>
+{%- endif -%}
+{% for job in jobs -%}
+<details>
+  <summary>{{ job.status_label }}{% if let Some(minutes) = job.every_minutes %} · every {{ minutes }} min{% else %} · once{% endif %}{% if let Some(next) = job.next_run %} · next <time datetime="{{ next }}">{{ next }}</time>{% endif %}</summary>
+  <pre class="activity-text">{{ job.prompt }}</pre>
+  <button type="button" data-action="delete-schedule" data-id="{{ job.id }}">Remove schedule</button>
+</details>
+{%- endfor %}

@@ -1,0 +1,25 @@
+<article class="msg {% if msg.is_user %}msg-user{% else %}msg-assistant{% endif %}" data-msg-id="{{ msg.id }}">
+  <div class="msg-role">{{ msg.role_label }}{% if let Some(name) = msg.model_name %}<span class="msg-model"> ({{ name }})</span>{% endif %}{% if let Some(ts) = msg.timestamp %}<time class="msg-time" datetime="{{ ts.iso }}">{{ ts.display }}</time>{% endif %}</div>
+  <div class="msg-card">
+    {% if !msg.is_user %}
+    <div class="msg-activity">
+      {% if !msg.reasoning.is_empty() %}<details class="activity reasoning"><summary>Reasoning</summary><div class="activity-text">{{ msg.reasoning }}</div></details>{% endif %}
+      {% for call in msg.tool_calls %}{{ call|safe }}{% endfor %}
+    </div>
+    {% endif %}
+    {% if !msg.attachments.is_empty() %}
+    <div class="msg-atts">{% for att in msg.attachments %}{% include "partials/attachment.html" %}{% endfor %}</div>
+    {% endif %}
+    <div class="msg-body">{{ msg.html|safe }}</div>
+    <textarea class="msg-raw" hidden>{{ msg.raw }}</textarea>
+  </div>
+  <div class="msg-actions">
+    {% if msg.tool_calls.is_empty() %}
+    <button type="button" data-action="copy-msg">Copy</button>
+    {% if msg.is_user %}<button type="button" data-action="edit-msg">Edit</button>{% endif %}
+    <button type="button" data-action="retry-msg">Retry</button>
+    {% if can_fork %}<button type="button" data-action="fork-chat">Fork here</button>{% endif %}
+    {% endif %}
+    <button type="button" class="danger" data-action="delete-msg">Delete</button>
+  </div>
+</article>

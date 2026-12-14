@@ -1,0 +1,7 @@
+{% if let Some(label) = item.group_label %}<div class="chat-group">{{ label }}</div>{% endif %}
+<div class="chat-item{% if item.active %} active{% endif %}" data-chat-id="{{ item.id }}" data-updated-at="{{ item.updated_at }}">
+  <a class="chat-link" href="/c/{{ item.id }}">{{ item.title }}</a>
+  <span class="row-btns">
+    <button type="button" class="icon-btn danger" data-action="delete-chat" data-id="{{ item.id }}" title="Delete chat">×</button>
+  </span>
+</div>

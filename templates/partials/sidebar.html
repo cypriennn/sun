@@ -1,0 +1,21 @@
+<aside id="sidebar" class="sidebar" aria-label="Chats and folders" tabindex="-1">
+  <a href="/" class="brand">
+    <img class="brand-logo" src="{{ brand_icon }}" alt="">
+    <span>{{ brand_name }}</span>
+  </a>
+  <div>
+    <a href="/" class="btn-primary">+ New chat</a>
+    <button type="button" id="new-folder-btn" title="New folder">+ Folder</button>
+  </div>
+  <form id="folder-form" hidden>
+    <input type="text" id="folder-name-input" placeholder="Folder name" maxlength="64">
+    <button type="submit">Add</button>
+  </form>
+  <nav>
+    {% for folder in folders %}{% include "partials/folder.html" %}{% endfor %}
+    <div id="root-chats">
+      {% for item in root_chats %}{% include "partials/chat_item.html" %}{% endfor %}
+    </div>
+  </nav>
+  {% if show_version %}<small class="app-version">Version {{ version }}</small>{% endif %}
+</aside>

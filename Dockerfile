@@ -2,6 +2,8 @@ FROM rust:1-slim AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY templates ./templates
+COPY static ./static
 RUN mkdir /data && cargo build --release --locked
 
 FROM gcr.io/distroless/cc-debian13:nonroot
